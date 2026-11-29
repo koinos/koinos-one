@@ -3118,7 +3118,9 @@ export function App() {
   const importProducerAccount = async (
     privateKeyOverride?: string,
     passwordOverride?: string,
-    confirmPasswordOverride?: string
+    confirmPasswordOverride?: string,
+    replaceExisting = false,
+    expectedWalletRevision?: string
   ) => {
     const bridge = getWalletBridge()
     if (!bridge?.importWallet) return false
@@ -3139,7 +3141,9 @@ export function App() {
         privateKey,
         password,
         network: nodeSettings.network,
-        baseDir: nodeSettings.baseDir
+        baseDir: nodeSettings.baseDir,
+        replaceExisting,
+        expectedWalletRevision: replaceExisting ? expectedWalletRevision : undefined
       })
 
       if (importResult.ok && importResult.address) {
@@ -3152,7 +3156,9 @@ export function App() {
       appendWalletActivity(t('wallet.importKeyTitle'), importResult)
 
       if (!importResult.ok) {
-        setWalletError(importResult.output || t('producer.unableImport'))
+        const refusal = importResult.output || t('producer.unableImport')
+        setWalletError(refusal)
+        await refreshWalletOverview(refusal)
         return false
       }
 
@@ -3171,7 +3177,9 @@ export function App() {
   const importWalletFromSeed = async (
     seedPhraseOverride?: string,
     passwordOverride?: string,
-    confirmPasswordOverride?: string
+    confirmPasswordOverride?: string,
+    replaceExisting = false,
+    expectedWalletRevision?: string
   ) => {
     const bridge = getWalletBridge()
     if (!bridge?.deriveFromSeed || !bridge?.importWallet) return false
@@ -3215,7 +3223,9 @@ export function App() {
         seedPhrase,
         derivationPath: derivedAccount.derivationPath,
         network: nodeSettings.network,
-        baseDir: nodeSettings.baseDir
+        baseDir: nodeSettings.baseDir,
+        replaceExisting,
+        expectedWalletRevision: replaceExisting ? expectedWalletRevision : undefined
       })
       const seedImportResult = {
         ok: importResult.ok,
@@ -3233,7 +3243,9 @@ export function App() {
       appendWalletActivity(t('wallet.importSeedTitle'), seedImportResult)
 
       if (!importResult.ok) {
-        setWalletError(importResult.output || t('wallet.unableImportSeed'))
+        const refusal = importResult.output || t('wallet.unableImportSeed')
+        setWalletError(refusal)
+        await refreshWalletOverview(refusal)
         return false
       }
 
@@ -3261,7 +3273,9 @@ export function App() {
       privateKeyWif?: string | null
       seedPhrase?: string | null
       derivationPath?: string | null
-    } | null
+    } | null,
+    replaceExisting = false,
+    expectedWalletRevision?: string
   ) => {
     const bridge = getWalletBridge()
     if (!bridge?.generate || !bridge?.importWallet) return false
@@ -3294,7 +3308,9 @@ export function App() {
         seedPhrase: generatedWallet.seedPhrase,
         derivationPath: generatedWallet.derivationPath || undefined,
         network: nodeSettings.network,
-        baseDir: nodeSettings.baseDir
+        baseDir: nodeSettings.baseDir,
+        replaceExisting,
+        expectedWalletRevision: replaceExisting ? expectedWalletRevision : undefined
       })
       const createResult = {
         ok: importResult.ok,
@@ -3312,7 +3328,9 @@ export function App() {
       appendWalletActivity(t('wallet.createTitle'), createResult)
 
       if (!importResult.ok) {
-        setWalletError(importResult.output || t('wallet.unableCreate'))
+        const refusal = importResult.output || t('wallet.unableCreate')
+        setWalletError(refusal)
+        await refreshWalletOverview(refusal)
         return false
       }
 
@@ -3800,11 +3818,11 @@ export function App() {
     }
   }
 
-  const refreshWalletOverview = async () => {
+  const refreshWalletOverview = async (preservedError?: string) => {
     const bridge = getWalletBridge()
     if (!bridge?.overview) return
     setWalletLoading(true)
-    setWalletError(null)
+    if (!preservedError) setWalletError(null)
     try {
       const result = await bridge.overview({ network: nodeSettings.network, rpcUrl: walletRpcUrl })
       setWalletOverview(result)
@@ -3814,6 +3832,7 @@ export function App() {
     } catch (error) {
       setWalletError(error instanceof Error ? error.message : 'Could not load wallet overview')
     } finally {
+      if (preservedError) setWalletError(preservedError)
       setWalletLoading(false)
     }
   }
@@ -5425,7 +5444,13 @@ export function App() {
       walletUnlockPassword={producerUnlockPassword}
       setWalletUnlockPassword={setProducerUnlockPassword}
       importWalletAccount={importWalletVaultAccount}
-      replaceWalletAccount={importProducerAccount}
+      replaceWalletAccount={(
+        privateKey: string,
+        password: string,
+        confirmPassword: string,
+        _accountName?: string,
+        expectedWalletRevision?: string
+      ) => importProducerAccount(privateKey, password, confirmPassword, true, expectedWalletRevision)}
       importWalletFromSeed={importWalletFromSeed}
       createWalletAccount={createWalletAccount}
       generateWalletDraft={generateWalletDraft}

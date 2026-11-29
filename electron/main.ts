@@ -945,6 +945,8 @@ const producerService = createProducerService({
 
 const walletService = createWalletService({
   loadTelenoWalletFile,
+  telenoWalletFileState,
+  inspectTelenoWalletFile,
   telenoProducerWalletFilePath,
   currentUnlockedProducerWallet,
   saveTelenoWallet,
@@ -1600,6 +1602,14 @@ function loadTelenoWalletFile(network?: KoinosNetworkId, migrate?: boolean): Tel
   return telenoStorage.loadWalletFile(network, migrate) as TelenoEncryptedWallet | null
 }
 
+function telenoWalletFileState(network?: KoinosNetworkId) {
+  return telenoStorage.walletFileState(network)
+}
+
+function inspectTelenoWalletFile(network?: KoinosNetworkId) {
+  return telenoStorage.inspectWalletFile(network)
+}
+
 function loadProducerProfile(network?: KoinosNetworkId): TelenoProducerProfile | null {
   return telenoStorage.loadProducerProfile(network) as TelenoProducerProfile | null
 }
@@ -1628,6 +1638,8 @@ function saveTelenoWallet(
     seedPhrase?: string
     derivationPath?: string
     network?: KoinosNetworkId
+    replaceExisting?: boolean
+    expectedWalletRevision?: string
   }
 ): string {
   return telenoStorage.saveWallet(privateKey, address, password, options)

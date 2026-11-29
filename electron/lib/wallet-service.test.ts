@@ -31,6 +31,8 @@ function createWalletTestService(options?: {
     storage,
     service: createWalletService({
       loadTelenoWalletFile: (network, migrate) => storage.loadWalletFile(network, migrate),
+      telenoWalletFileState: (network) => storage.walletFileState(network),
+      inspectTelenoWalletFile: (network) => storage.inspectWalletFile(network),
       telenoProducerWalletFilePath: (network) => storage.producerWalletFilePath(network),
       currentUnlockedProducerWallet: (network) => storage.getUnlockedWallet(network),
       saveTelenoWallet: (privateKey, address, password, options) => storage.saveWallet(privateKey, address, password, options),
@@ -225,6 +227,79 @@ describe('wallet-service helpers', () => {
     expect(unlockResult.output).not.toContain('authenticate data')
   })
 
+  it('reports an unreadable vault as existing and blocks replacement until explicit deletion', async () => {
+    const { service, storage } = createWalletTestService()
+    const [account] = deriveWalletAccountsFromSeed('test test test test test test test test test test test junk', 1)
+    const file = storage.producerWalletFilePath('mainnet')
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, '{"version":2,"accounts":[')
+    const before = fs.readFileSync(file)
+
+    const overview = await service.walletOverview({ network: 'mainnet' })
+    expect(overview).toMatchObject({
+      ok: false,
+      walletExists: true,
+      walletState: 'unreadable',
+      accountCount: 0,
+      accounts: [],
+      unlocked: false
+    })
+    expect(overview.output).toContain('bytes were preserved')
+
+    const imported = await service.walletImport({
+      network: 'mainnet',
+      privateKey: account.privateKeyWif,
+      password: 'replacement-password'
+    })
+    expect(imported.ok).toBe(false)
+    expect(imported.output).toContain('Delete it explicitly')
+    expect(fs.readFileSync(file).equals(before)).toBe(true)
+
+    const unlocked = await service.walletUnlock({ network: 'mainnet', password: 'replacement-password' })
+    expect(unlocked.ok).toBe(false)
+    expect(unlocked.output).toContain('bytes were preserved')
+  })
+
+  it('requires an explicit exact revision before root import replaces a vault', async () => {
+    const { service, storage } = createWalletTestService()
+    const [first, second, third] = deriveWalletAccountsFromSeed('test test test test test test test test test test test junk', 3)
+    expect((await service.walletImport({ privateKey: first.privateKeyWif, password: 'first-password' })).ok).toBe(true)
+    const approved = await service.walletOverview()
+    const walletPath = storage.producerWalletFilePath('mainnet')
+    const firstBytes = fs.readFileSync(walletPath)
+    const firstSession = structuredClone(storage.getUnlockedWallet('mainnet'))
+
+    const unconfirmed = await service.walletImport({ privateKey: second.privateKeyWif, password: 'second-password' })
+    expect(unconfirmed.ok).toBe(false)
+    expect(unconfirmed.output).toContain('explicitly confirm replacement')
+    expect(unconfirmed.output).toContain('Close and reopen the replacement dialog')
+    expect(fs.readFileSync(walletPath).equals(firstBytes)).toBe(true)
+    expect(storage.getUnlockedWallet('mainnet')).toEqual(firstSession)
+
+    const confirmed = await service.walletImport({
+      privateKey: second.privateKeyWif,
+      password: 'second-password',
+      replaceExisting: true,
+      expectedWalletRevision: approved.walletRevision || undefined
+    })
+    expect(confirmed.ok).toBe(true)
+    expect(confirmed.address).toBe(second.address)
+    const replacementBytes = fs.readFileSync(walletPath)
+    const replacementSession = structuredClone(storage.getUnlockedWallet('mainnet'))
+
+    const staleConfirmation = await service.walletImport({
+      privateKey: third.privateKeyWif,
+      password: 'third-password',
+      replaceExisting: true,
+      expectedWalletRevision: approved.walletRevision || undefined
+    })
+    expect(staleConfirmation.ok).toBe(false)
+    expect(staleConfirmation.output).toContain('no longer current')
+    expect(staleConfirmation.output).toContain('Close and reopen the replacement dialog')
+    expect(fs.readFileSync(walletPath).equals(replacementBytes)).toBe(true)
+    expect(storage.getUnlockedWallet('mainnet')).toEqual(replacementSession)
+  })
+
   it('syncs non-mainnet private-key wallet account changes to the runtime producer config', async () => {
     const updates: Array<{ address: string; network?: string; baseDir?: string }> = []
     const { service } = createWalletTestService({
@@ -325,6 +400,15 @@ describe('wallet-service helpers', () => {
         loadTelenoWalletFile: () => ({
           address: protectedAddress,
           activeAccountId: 'acc_1'
+        }),
+        telenoWalletFileState: () => 'ready',
+        inspectTelenoWalletFile: () => ({
+          state: 'ready',
+          wallet: {
+            address: protectedAddress,
+            activeAccountId: 'acc_1'
+          },
+          revision: '0'.repeat(64)
         }),
         telenoProducerWalletFilePath: () => '/tmp/wallet.json',
         currentUnlockedProducerWallet: () => null,
