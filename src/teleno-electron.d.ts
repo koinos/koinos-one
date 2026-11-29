@@ -1305,7 +1305,7 @@ declare global {
       deleteWallet: (params?: TelenoWalletRpcParams) => Promise<TelenoWalletDeleteResult>
       addressFromWif: (params?: TelenoWalletAddressParams) => Promise<TelenoWalletAddressResult>
       deriveFromSeed: (params?: TelenoWalletDeriveFromSeedParams) => Promise<TelenoWalletDeriveFromSeedResult>
-      showSeed: (params?: TelenoWalletRpcParams) => Promise<TelenoWalletShowSeedResult>
+      showSeed: (params?: TelenoWalletRpcParams & { accountId?: string; password?: string }) => Promise<TelenoWalletShowSeedResult>
       chainInfo: (params?: TelenoWalletRpcParams) => Promise<TelenoWalletChainInfoResult>
       block: (params?: TelenoWalletBlockParams) => Promise<TelenoWalletBlockResult>
       balance: (params?: TelenoWalletAddressQueryParams) => Promise<TelenoWalletBalanceResult>

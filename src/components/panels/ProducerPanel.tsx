@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { hasRuntimeProducerIdentity, resolveProducerDisplayAddress } from '../../app/producer'
 import { formatDateTime, formatDecimalValue } from '../../app/utils'
 import type { BlockRow } from '../../app/types'
@@ -20,6 +20,8 @@ export function ProducerPanel(props: ProducerPanelProps) {
     producerRefreshSeconds,
     producerSetupComplete,
     signingWalletAddress,
+    walletUnlocked,
+    network,
     producerLocalPublicKey,
     producerRegisterDisabled,
     producerConfiguredWalletMismatch,
@@ -37,6 +39,12 @@ export function ProducerPanel(props: ProducerPanelProps) {
   } = props
 
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false)
+  const [registrationPassword, setRegistrationPassword] = useState('')
+
+  useEffect(() => {
+    setRegistrationPassword('')
+  }, [walletUnlocked, signingWalletAddress, network])
+
   const localPublicKey = producerLocalPublicKey || ''
   const displayProducerAddress = producerSetupComplete
     ? resolveProducerDisplayAddress({
@@ -218,16 +226,24 @@ export function ProducerPanel(props: ProducerPanelProps) {
                 </button>
               ) : null}
               {signingWalletAddress ? (
-                <button
-                  type="button"
-                  className="primary-button"
-                  onClick={() => {
-                    void registerNodeProducer(signingWalletAddress)
-                  }}
-                  disabled={producerRegisterDisabled}
-                >
-                  {nodeProducerActionLoading === 'register' ? t('producer.registering') : producerRegisterActionText}
-                </button>
+                <>
+                  <label className="wallet-create-password-field">
+                    {t('wallet.reauthenticationPassword')}
+                    <input className="wallet-create-password-input" type="password" autoComplete="off" value={registrationPassword} onChange={(event) => setRegistrationPassword(event.target.value)} disabled={!walletUnlocked || nodeProducerActionLoading !== null} />
+                  </label>
+                  <button
+                    type="button"
+                    className="primary-button"
+                    onClick={() => {
+                      const password = registrationPassword
+                      setRegistrationPassword('')
+                      void registerNodeProducer(signingWalletAddress, password)
+                    }}
+                    disabled={producerRegisterDisabled || !walletUnlocked}
+                  >
+                    {nodeProducerActionLoading === 'register' ? t('producer.registering') : producerRegisterActionText}
+                  </button>
+                </>
               ) : (
                 <button type="button" className="primary-button" onClick={openWalletTab}>
                   {t('producer.openWalletAction')}
@@ -274,19 +290,27 @@ export function ProducerPanel(props: ProducerPanelProps) {
                   })}
                 </p>
               </div>
-              <button
-                type="button"
-                className="ghost-button"
-                onClick={() => {
-                  void registerNodeProducer(signingWalletAddress)
-                }}
-                disabled={producerReconfigureDisabled}
-                title={t('producer.walletMismatchActionHelp')}
-              >
-                {nodeProducerActionLoading === 'register'
-                  ? t('producer.registering')
-                  : t('producer.reconfigureAction')}
-              </button>
+              <div className="producer-reauth-controls">
+                <label className="wallet-create-password-field">
+                  {t('wallet.reauthenticationPassword')}
+                  <input className="wallet-create-password-input" type="password" autoComplete="off" value={registrationPassword} onChange={(event) => setRegistrationPassword(event.target.value)} disabled={!walletUnlocked || nodeProducerActionLoading !== null} />
+                </label>
+                <button
+                  type="button"
+                  className="ghost-button"
+                  onClick={() => {
+                    const password = registrationPassword
+                    setRegistrationPassword('')
+                    void registerNodeProducer(signingWalletAddress, password)
+                  }}
+                  disabled={producerReconfigureDisabled || !walletUnlocked}
+                  title={t('producer.walletMismatchActionHelp')}
+                >
+                  {nodeProducerActionLoading === 'register'
+                    ? t('producer.registering')
+                    : t('producer.reconfigureAction')}
+                </button>
+              </div>
             </div>
           )}
 

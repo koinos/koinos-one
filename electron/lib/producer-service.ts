@@ -933,7 +933,8 @@ function isMissingProducerPublicKeyRecordError(error: unknown): boolean {
 
 export function createProducerService(deps: ProducerServiceDeps) {
   async function telenoNodeProducerOverview(
-    input?: TelenoNodeProducerOverviewInput
+    input?: TelenoNodeProducerOverviewInput,
+    options?: { localOnly?: boolean }
   ): Promise<TelenoNodeProducerOverviewResult> {
     const settings = deps.normalizeNodeSettings(input)
     const configProducer = deps.producerAddressFromRuntimeConfig(settings)
@@ -995,6 +996,8 @@ export function createProducerService(deps: ProducerServiceDeps) {
       estimatedUsdPerMonth: null,
       lastProducedBlockAt: null
     }
+
+    if (options?.localOnly) return baseResult
 
     try {
       const provider = new Provider([rpcUrl])
@@ -1701,36 +1704,36 @@ export function createProducerService(deps: ProducerServiceDeps) {
     const persistProfile = input?.persistProfile !== false
     const localProducerKey = deps.resolveLocalProducerPublicKey(settings)
 
-    const fail = async (message: string): Promise<TelenoNodeProducerRegisterResult> => ({
+    const fail = async (message: string, localOnly = false): Promise<TelenoNodeProducerRegisterResult> => ({
       ok: false,
       producerAddress,
       output: message,
-      overview: await telenoNodeProducerOverview({ ...settings, producerAddress, rpcUrl })
+      overview: await telenoNodeProducerOverview({ ...settings, producerAddress, rpcUrl }, { localOnly })
     })
 
     if (!producerAddress) {
-      return fail('No producer address available. Configure one in the Producer tab or import an account into Koinos One.')
+      return fail('No producer address available. Configure one in the Producer tab or import an account into Koinos One.', true)
     }
 
     if (!deps.safeIsChecksumAddress(producerAddress)) {
-      return fail('Invalid producer address format.')
+      return fail('Invalid producer address format.', true)
     }
 
     if (!localProducerKey.publicKey) {
-      return fail('No local producer public key was found in BASEDIR/block_producer.')
+      return fail('No local producer public key was found in BASEDIR/block_producer.', true)
     }
 
-    let wallet: TelenoUnlockedWallet | null = deps.currentUnlockedProducerWallet(settings.network)
-    if (!wallet && password.trim()) {
+    let wallet: TelenoUnlockedWallet | null = null
+    if (password.length > 0) {
       try {
         wallet = deps.unlockTelenoWalletSession(password, settings.network)
       } catch {
-        return fail('Invalid producer account password.')
+        return fail('Invalid producer account password.', true)
       }
     }
 
     if (!wallet) {
-      return fail('Producer account is locked. Unlock it in the Producer tab.')
+      return fail('Enter the wallet password again to register the producer key.', true)
     }
 
     const signerAccount = resolveUnlockedProducerSigner(wallet, signerAccountId)

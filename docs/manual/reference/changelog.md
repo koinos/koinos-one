@@ -12,6 +12,7 @@ All notable changes to this project are documented in this file.
 
 - Migrate wallet secrets only after successful authentication and preserve the
   vault on failed migration.
+- Require fresh authorization for secret actions, enforce wallet idle expiry, and keep failed producer pre-authentication local.
 
 
 <a id="version-1.2.0"></a>

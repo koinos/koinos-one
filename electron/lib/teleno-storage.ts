@@ -111,6 +111,7 @@ const PUBLIC_RPC_NETWORKS: KoinosNetworkId[] = ['mainnet', 'testnet', 'custom']
 const TELENO_APP_PREFERENCES_FILE = 'app-preferences.v1.json'
 const TELENO_REMOTE_INVENTORY_FILE = 'remote-nodes.inventory.v1.json'
 const TELENO_REMOTE_RECEIPTS_FILE = 'remote-nodes.receipts.v1.json'
+export const WALLET_IDLE_LOCK_MS = 5 * 60 * 1000
 let cachedWalletCoordinationDatabase: WalletCoordinationDatabaseConstructor | undefined
 
 function walletCoordinationDatabase(): WalletCoordinationDatabaseConstructor {
@@ -690,6 +691,24 @@ export function createTelenoStorage(userDataPath: string) {
   let unlockedWallet: TelenoUnlockedWallet | null = null
   let unlockedWalletNetwork: KoinosNetworkId | null = null
   let unlockedWalletRevision: string | null = null
+  let walletIdleDeadline = 0
+  let walletIdleTimer: ReturnType<typeof setTimeout> | null = null
+
+  const clearWalletSession = () => {
+    if (walletIdleTimer) clearTimeout(walletIdleTimer)
+    walletIdleTimer = null
+    walletIdleDeadline = 0
+    unlockedWallet = null
+    unlockedWalletNetwork = null
+    unlockedWalletRevision = null
+  }
+
+  const startWalletSessionDeadline = () => {
+    if (walletIdleTimer) clearTimeout(walletIdleTimer)
+    walletIdleDeadline = Date.now() + WALLET_IDLE_LOCK_MS
+    walletIdleTimer = setTimeout(clearWalletSession, WALLET_IDLE_LOCK_MS)
+    walletIdleTimer.unref?.()
+  }
 
   const scopedSecureStoragePath = (network?: KoinosNetworkId) => {
     if (!network) return secureStoragePath(userDataPath)
@@ -712,6 +731,7 @@ export function createTelenoStorage(userDataPath: string) {
     network ? normalizeKoinosNetworkId(network) : null
 
   const getUnlockedWalletForNetwork = (network?: KoinosNetworkId): TelenoUnlockedWallet | null => {
+    if (unlockedWallet && Date.now() >= walletIdleDeadline) clearWalletSession()
     const requestedNetwork = requestedWalletNetwork(network)
     if (!requestedNetwork) return unlockedWallet
     if (unlockedWalletNetwork !== requestedNetwork) return null
@@ -721,9 +741,7 @@ export function createTelenoStorage(userDataPath: string) {
   const clearUnlockedWalletForNetwork = (network?: KoinosNetworkId): void => {
     const requestedNetwork = requestedWalletNetwork(network)
     if (requestedNetwork && unlockedWalletNetwork !== requestedNetwork) return
-    unlockedWallet = null
-    unlockedWalletNetwork = null
-    unlockedWalletRevision = null
+    clearWalletSession()
   }
 
   const loadAppPreferences = (): TelenoAppPreferencesResult => {
@@ -1291,6 +1309,7 @@ export function createTelenoStorage(userDataPath: string) {
           unlockedWallet = unlocked
           unlockedWalletNetwork = requestedNetwork
           unlockedWalletRevision = revision
+          startWalletSessionDeadline()
         }
       : undefined
 
@@ -1345,6 +1364,7 @@ export function createTelenoStorage(userDataPath: string) {
       unlockedWallet = unlocked
       unlockedWalletNetwork = requestedNetwork
       unlockedWalletRevision = revision
+      startWalletSessionDeadline()
     })
   }
 
