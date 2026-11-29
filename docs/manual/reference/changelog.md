@@ -5,6 +5,11 @@
 All notable changes to this project are documented in this file.
 
 
+<a id="version-1.2.1-dev.0"></a>
+<a id="v1.2.1-dev.0"></a>
+## [1.2.1-dev.0] - Unreleased
+
+
 <a id="version-1.2.0"></a>
 <a id="v1.2.0"></a>
 ## [1.2.0] - 2026-11-29
