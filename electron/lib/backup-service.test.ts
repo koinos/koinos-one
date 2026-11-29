@@ -13,6 +13,7 @@ import {
   createBackupService,
   extractBlockchainBackupDirectories,
   extractHeadInfoSummary,
+  localNodeJsonRpcUrl,
   normalizeBlockchainBackupArchiveUrl,
   parseBlockchainBackupMetadataDirectories,
   parseBlockchainBackupSha256Checksum,
@@ -127,7 +128,7 @@ describe('legacy archive restore', () => {
     const runCommand = vi.fn(async (command: string, args: string[], options: { cwd: string }) => {
       expect(command).toBe(tar)
       expect(args[0]).toBe('-xzf')
-      expect(args[1].startsWith(`${repoPath}${path.sep}`)).toBe(true)
+      expect(args[1].startsWith(`${fs.realpathSync(repoPath)}${path.sep}`)).toBe(true)
       execFileSync(command, args, { cwd: options.cwd })
       return { ok: true, code: 0, output: '' }
     })
@@ -474,6 +475,17 @@ foo
       headId: '',
       output: 'chain.get_head_info no devolvio head_topology.id'
     })
+  })
+
+  it('verifies a restored node through the JSON-RPC endpoint in its runtime config', () => {
+    const settings = nodeSettings()
+    fs.writeFileSync(
+      path.join(settings.baseDir, 'config.yml'),
+      'jsonrpc:\n  listen: 127.0.0.1:18122\n',
+      'utf8'
+    )
+
+    expect(localNodeJsonRpcUrl(settings)).toBe('http://127.0.0.1:18122/')
   })
 
   it('writes UX backup settings into the native backup config', () => {

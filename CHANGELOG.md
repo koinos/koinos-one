@@ -2,10 +2,15 @@
 
 All notable changes to this project are documented in this file.
 
-## [1.2.0-dev.0] - Unreleased
+## [1.2.0] - 2026-11-29
 
 ### Fixed
 
+- Resolve bundled node configuration templates directly from the packaged app
+  resources so a fresh installation can prepare and start its local observer
+  without attempting to copy files into the read-only application archive.
+- Verify a restored node through the JSON-RPC endpoint configured in its active
+  runtime profile instead of assuming port 8080.
 - Verify the existing wallet password before adding an imported key to a vault.
 - Keep the Electron main window on the app entry, verify the sender frame
   before privileged IPC, and run the renderer in the sandbox.
@@ -28,9 +33,8 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
-- Continued the 1.2.0 development track after the 1.1.1 macOS distribution
-  patch. New user-facing work must be documented under this version until the
-  next release is prepared.
+- Promoted the completed 1.2.0 development track to a stable Apple Silicon
+  release after the 1.1.1 macOS distribution patch.
 
 ## [1.1.1] - 2026-07-19
 

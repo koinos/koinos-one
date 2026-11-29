@@ -5,6 +5,7 @@ import path from 'node:path'
 import {
   DEFAULT_BASEDIR,
   DEFAULT_PUBLIC_RPC_URLS,
+  isPackagedBuild,
   resolveDefaultKoinosRepoPath,
   resolveKoinosConfigRoot
 } from './constants'
@@ -61,6 +62,8 @@ export function verifyWritableDirectory(dirPath: string): void {
 }
 
 export function configDirPath(settings: { repoPath: string }): string {
+  if (isPackagedBuild()) return resolveKoinosConfigRoot()
+
   const repoConfigDir = path.join(settings.repoPath, 'config')
   if (fs.existsSync(path.join(repoConfigDir, 'config.yml'))) return repoConfigDir
 
@@ -76,6 +79,8 @@ export function configDirPath(settings: { repoPath: string }): string {
 }
 
 export function configExampleDirPath(settings: { repoPath: string }): string {
+  if (isPackagedBuild()) return resolveKoinosConfigRoot()
+
   const repoExampleDir = path.join(settings.repoPath, 'config-example')
   if (fs.existsSync(path.join(repoExampleDir, 'config.yml'))) return repoExampleDir
 

@@ -212,4 +212,34 @@ describe('electron node paths', () => {
     expect(configExampleDirPath(settings)).toBe(configExampleDir)
     expect(managedFilePath(settings, 'config')).toBe(path.join(configDir, 'config.yml'))
   })
+
+  it('uses bundled config resources directly in a packaged app', () => {
+    const processWithElectronPaths = process as NodeJS.Process & {
+      defaultApp?: boolean
+      resourcesPath?: string
+    }
+    const originalDefaultApp = processWithElectronPaths.defaultApp
+    const originalResourcesPath = processWithElectronPaths.resourcesPath
+    const resourcesPath = createTempDir('teleno-packaged-resources-')
+    const bundledConfigDir = path.join(resourcesPath, 'teleno', 'config')
+    fs.mkdirSync(bundledConfigDir, { recursive: true })
+    fs.writeFileSync(path.join(bundledConfigDir, 'config.yml'), 'global:\n  log-level: info\n')
+
+    Object.defineProperty(process, 'defaultApp', { value: false, configurable: true })
+    Object.defineProperty(process, 'resourcesPath', { value: resourcesPath, configurable: true })
+
+    try {
+      const settings = {
+        repoPath: path.join(resourcesPath, 'app.asar', 'vendor', 'koinos', 'koinos'),
+        baseDir: path.join(resourcesPath, 'disposable', '.koinos')
+      }
+
+      expect(configDirPath(settings)).toBe(bundledConfigDir)
+      expect(configExampleDirPath(settings)).toBe(bundledConfigDir)
+      expect(managedFilePath(settings, 'config')).toBe(path.join(bundledConfigDir, 'config.yml'))
+    } finally {
+      Object.defineProperty(process, 'defaultApp', { value: originalDefaultApp, configurable: true })
+      Object.defineProperty(process, 'resourcesPath', { value: originalResourcesPath, configurable: true })
+    }
+  })
 })
