@@ -224,17 +224,19 @@ async function openAdvancedNodeSettings(page: Page) {
   await page.goto('/')
   await page.locator('#tab-settings').click()
   await page.getByRole('button', { name: 'Node Settings' }).click()
-  const panel = page.locator('.microservices-config-panel')
+  const panel = page.locator('.node-config-panel')
   await expect(panel).toBeVisible()
   await expect(panel.getByRole('heading', { name: 'Node Settings' })).toBeVisible()
 
-  await panel.evaluate((node) => {
-    for (const section of Array.from(node.querySelectorAll('.config-section'))) {
-      if (!section.querySelector('.config-section-fields')) {
-        section.querySelector<HTMLElement>('.config-section-header')?.click()
-      }
+  const sectionHeaders = panel.locator('.config-section-header')
+  for (let index = 0; index < await sectionHeaders.count(); index += 1) {
+    const header = sectionHeaders.nth(index)
+    if ((await header.locator('.collapse-indicator').textContent()) === '\u25b6') {
+      await header.evaluate((node) => (node as HTMLElement).click())
+      await expect(header.locator('.collapse-indicator')).toHaveText('\u25bc')
     }
-  })
+  }
+  await page.evaluate(() => window.scrollTo(0, 0))
 
   return panel
 }
@@ -253,7 +255,7 @@ test('renders the monolith Node Settings surface without legacy store sections',
   expect(sectionTitles).not.toContain('Contract Meta Store')
   expect(sectionTitles).not.toContain('Account History')
 
-  await expect(panel.getByText('Ignored legacy settings')).toBeVisible()
+  await expect(panel.getByText('Ignored legacy settings')).toHaveCount(0)
   await expect(panel.getByText('Public RPC without an ACL')).toBeVisible()
   await expect(panel.getByText('Peer Discovery', { exact: true })).toBeVisible()
   await expect(panel.getByText('Target Peer Count', { exact: true })).toBeVisible()
