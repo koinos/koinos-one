@@ -39,6 +39,7 @@ import type {
 } from './main-types'
 import { normalizeBackupSettings } from './node-paths'
 import { legacyBackupUrlForNetwork, normalizeBlockchainBackupArchiveUrl } from './legacy-backup-url'
+import { normalizeConnectHost, resolveRuntimeListenPorts } from './runtime-listen'
 import { directoryHasEntries } from './workspace-service'
 
 const BLOCKCHAIN_BACKUP_REQUIRED_DIRS = ['chain', 'block_store'] as const
@@ -1601,15 +1602,10 @@ function createBackupProgressReporter(
   }
 }
 
-function localNodeJsonRpcUrl(
-  settings: TelenoNodeSettings,
-  serviceDefinitions: Map<string, ServiceDefinition>,
-  composeServicePortByTarget: BackupServiceDeps['composeServicePortByTarget']
-): string {
-  const jsonrpcPort = composeServicePortByTarget(serviceDefinitions.get('jsonrpc'), 8080)
-  const host =
-    jsonrpcPort?.host && jsonrpcPort.host !== '0.0.0.0' && jsonrpcPort.host !== '::' ? jsonrpcPort.host : '127.0.0.1'
-  const port = jsonrpcPort?.publishedPort ?? 8080
+export function localNodeJsonRpcUrl(settings: TelenoNodeSettings): string {
+  const runtimePorts = resolveRuntimeListenPorts(settings)
+  const host = normalizeConnectHost(runtimePorts.jsonrpc.host)
+  const port = runtimePorts.jsonrpc.port ?? 8080
   return `http://${host}:${port}/`
 }
 
@@ -1756,10 +1752,9 @@ export function createBackupService(deps: BackupServiceDeps) {
 
   async function waitForLocalNodeJsonRpcVerification(
     settings: TelenoNodeSettings,
-    serviceDefinitions: Map<string, ServiceDefinition>,
     timeoutMs = 120000
   ): Promise<{ ok: boolean; output: string }> {
-    const rpcUrl = localNodeJsonRpcUrl(settings, serviceDefinitions, deps.composeServicePortByTarget)
+    const rpcUrl = localNodeJsonRpcUrl(settings)
     const startedAt = Date.now()
     let lastOutput = ''
 
@@ -1950,7 +1945,7 @@ export function createBackupService(deps: BackupServiceDeps) {
         }
 
         reportProgress('verify', 96, 'Verifying local JSON-RPC response from chain.get_head_info')
-        const verification = await waitForLocalNodeJsonRpcVerification(lockedSettings, serviceDefinitions)
+        const verification = await waitForLocalNodeJsonRpcVerification(lockedSettings)
         notes.push(verification.output)
         const status = await deps.telenoNodeStatus(lockedSettings)
         reportProgress(

@@ -6,6 +6,11 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Resolve bundled node configuration templates directly from the packaged app
+  resources so a fresh installation can prepare and start its local observer
+  without attempting to copy files into the read-only application archive.
+- Verify a restored node through the JSON-RPC endpoint configured in its active
+  runtime profile instead of assuming port 8080.
 - Verify the existing wallet password before adding an imported key to a vault.
 - Keep the Electron main window on the app entry, verify the sender frame
   before privileged IPC, and run the renderer in the sandbox.

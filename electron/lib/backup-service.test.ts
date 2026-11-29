@@ -13,6 +13,7 @@ import {
   createBackupService,
   extractBlockchainBackupDirectories,
   extractHeadInfoSummary,
+  localNodeJsonRpcUrl,
   normalizeBlockchainBackupArchiveUrl,
   parseBlockchainBackupMetadataDirectories,
   parseBlockchainBackupSha256Checksum,
@@ -474,6 +475,17 @@ foo
       headId: '',
       output: 'chain.get_head_info no devolvio head_topology.id'
     })
+  })
+
+  it('verifies a restored node through the JSON-RPC endpoint in its runtime config', () => {
+    const settings = nodeSettings()
+    fs.writeFileSync(
+      path.join(settings.baseDir, 'config.yml'),
+      'jsonrpc:\n  listen: 127.0.0.1:18122\n',
+      'utf8'
+    )
+
+    expect(localNodeJsonRpcUrl(settings)).toBe('http://127.0.0.1:18122/')
   })
 
   it('writes UX backup settings into the native backup config', () => {
