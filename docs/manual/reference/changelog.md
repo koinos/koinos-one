@@ -5,9 +5,9 @@
 All notable changes to this project are documented in this file.
 
 
-<a id="version-1.2.0-dev.0"></a>
-<a id="v1.2.0-dev.0"></a>
-## [1.2.0-dev.0] - Unreleased
+<a id="version-1.2.0"></a>
+<a id="v1.2.0"></a>
+## [1.2.0] - 2026-11-29
 
 ### Fixed
 
@@ -33,9 +33,8 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
-- Continued the 1.2.0 development track after the 1.1.1 macOS distribution
-  patch. New user-facing work must be documented under this version until the
-  next release is prepared.
+- Promoted the completed 1.2.0 development track to a stable Apple Silicon
+  release after the 1.1.1 macOS distribution patch.
 
 
 <a id="version-1.1.1"></a>

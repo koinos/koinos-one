@@ -127,7 +127,7 @@ describe('legacy archive restore', () => {
     const runCommand = vi.fn(async (command: string, args: string[], options: { cwd: string }) => {
       expect(command).toBe(tar)
       expect(args[0]).toBe('-xzf')
-      expect(args[1].startsWith(`${repoPath}${path.sep}`)).toBe(true)
+      expect(args[1].startsWith(`${fs.realpathSync(repoPath)}${path.sep}`)).toBe(true)
       execFileSync(command, args, { cwd: options.cwd })
       return { ok: true, code: 0, output: '' }
     })
