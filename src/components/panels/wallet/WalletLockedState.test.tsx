@@ -19,7 +19,10 @@ const translations: Record<string, string> = {
   'wallet.password': 'Password',
   'wallet.unlockAction': 'Unlock',
   'wallet.unlockDescription': 'Unlock the encrypted wallet stored in Koinos One for the current app session.',
-  'wallet.unlockTitle': 'Unlock'
+  'wallet.unlockTitle': 'Unlock',
+  'wallet.unreadableVaultRecovery': 'Import and create are blocked to preserve the existing vault.',
+  'wallet.unreadableVaultSummary': 'The stored vault could not be read. Its bytes have not been changed.',
+  'wallet.unreadableVaultTitle': 'Unreadable wallet vault'
 }
 
 function t(key: string, values: Record<string, string | number> = {}): string {
@@ -27,12 +30,13 @@ function t(key: string, values: Record<string, string | number> = {}): string {
   return template.replace(/\{(\w+)\}/g, (_match, token: string) => String(values[token] ?? `{${token}}`))
 }
 
-function renderLockedState(showRecovery = false): string {
+function renderLockedState(showRecovery = false, walletState: TelenoWalletFileState = 'ready'): string {
   return renderToStaticMarkup(
     <WalletLockedState
       t={t}
       walletOverview={{
         walletExists: true,
+        walletState,
         walletAddress: '15N8CEwEfTqk1Uqqz8FfGerk2E6V5GNDox',
         accountCount: 1,
         hasSeedPhrase: true
@@ -70,5 +74,18 @@ describe('WalletLockedState', () => {
     expect(html).toContain('Import with seed')
     expect(html).toContain('Create')
     expect(html).toContain('Delete wallet')
+  })
+
+  it('shows only explicit deletion when the existing vault is unreadable', () => {
+    const html = renderLockedState(false, 'unreadable')
+
+    expect(html).toContain('Unreadable wallet vault')
+    expect(html).toContain('Its bytes have not been changed')
+    expect(html).toContain('Import and create are blocked')
+    expect(html).toContain('Delete wallet')
+    expect(html).not.toContain('type="password"')
+    expect(html).not.toContain('Import with WIF')
+    expect(html).not.toContain('Import with seed')
+    expect(html).not.toContain('>Create<')
   })
 })

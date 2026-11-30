@@ -738,6 +738,7 @@ declare global {
   }
 
   type TelenoWalletAccountKind = 'derived' | 'imported-wif' | 'watch-only'
+  type TelenoWalletFileState = 'missing' | 'ready' | 'unreadable'
 
   type TelenoWalletAccountSummary = {
     id: string
@@ -757,6 +758,8 @@ declare global {
     rpcUrl: string
     walletFilePath: string
     walletExists: boolean
+    walletState: TelenoWalletFileState
+    walletRevision: string | null
     walletAddress: string | null
     walletCreatedAt: string | null
     activeAccountId: string | null
@@ -782,6 +785,8 @@ declare global {
     password?: string
     seedPhrase?: string
     derivationPath?: string
+    replaceExisting?: boolean
+    expectedWalletRevision?: string
   }
 
   type TelenoWalletImportResult = {

@@ -131,13 +131,18 @@ export function WalletPanel(props: WalletPanelProps) {
   const [derivedAccountName, setDerivedAccountName] = useState('')
   const [renameAccountName, setRenameAccountName] = useState('')
   const [selectedAccountForEdit, setSelectedAccountForEdit] = useState<TelenoWalletAccountSummary | null>(null)
+  const [importReplacementRevision, setImportReplacementRevision] = useState<string | null>(null)
+  const [seedReplacementRevision, setSeedReplacementRevision] = useState<string | null>(null)
+  const [createReplacementRevision, setCreateReplacementRevision] = useState<string | null>(null)
 
   const createDraftRequestIdRef = useRef(0)
   const showSeedRequestIdRef = useRef(0)
   const hasWallet = Boolean(walletOverview?.walletExists)
+  const unreadableWallet = walletOverview?.walletState === 'unreadable'
   const walletUnlocked = Boolean(walletOverview?.unlocked)
   const walletLocked = hasWallet && !walletUnlocked
   const importWifReplacesVault = setupMode || !hasWallet || walletLocked
+  const replacesExistingVault = hasWallet && (walletLocked || setupMode)
   const isBusy = walletLoading || walletActionLoading !== null
   const accounts = walletOverview?.accounts || []
   const showCreateModalError = createModalOpen && createAttempted && Boolean(walletError)
@@ -163,6 +168,7 @@ export function WalletPanel(props: WalletPanelProps) {
     setCreatePassword('')
     setCreatePasswordConfirm('')
     setCreateAttempted(false)
+    setCreateReplacementRevision(null)
   }
 
   const closeImportModal = () => {
@@ -171,6 +177,7 @@ export function WalletPanel(props: WalletPanelProps) {
     setWalletImportPassword('')
     setWalletImportAccountName('')
     setImportPasswordConfirm('')
+    setImportReplacementRevision(null)
   }
 
   const closeImportSeedModal = () => {
@@ -178,6 +185,17 @@ export function WalletPanel(props: WalletPanelProps) {
     setWalletImportSeedPhrase('')
     setWalletImportSeedPassword('')
     setImportSeedPasswordConfirm('')
+    setSeedReplacementRevision(null)
+  }
+
+  const openImportModal = () => {
+    setImportReplacementRevision(replacesExistingVault ? walletOverview?.walletRevision || null : null)
+    setImportModalOpen(true)
+  }
+
+  const openImportSeedModal = () => {
+    setSeedReplacementRevision(replacesExistingVault ? walletOverview?.walletRevision || null : null)
+    setImportSeedModalOpen(true)
   }
 
   const closeCreateAccountModal = () => {
@@ -203,6 +221,7 @@ export function WalletPanel(props: WalletPanelProps) {
   }
 
   const openCreateModal = () => {
+    setCreateReplacementRevision(replacesExistingVault ? walletOverview?.walletRevision || null : null)
     setCreateModalOpen(true)
     setCreateWalletDraft(null)
     setCreateSeedPhrase('')
@@ -339,8 +358,8 @@ export function WalletPanel(props: WalletPanelProps) {
           t={t}
           hasWalletControls={hasWalletControls}
           isBusy={isBusy}
-          onImportWif={() => setImportModalOpen(true)}
-          onImportSeed={() => setImportSeedModalOpen(true)}
+          onImportWif={openImportModal}
+          onImportSeed={openImportSeedModal}
           onCreateWallet={openCreateModal}
         />
       ) : !walletUnlocked ? (
@@ -356,9 +375,9 @@ export function WalletPanel(props: WalletPanelProps) {
           }}
           hasWalletControls={hasWalletControls}
           walletActionLoading={walletActionLoading}
-          showRecovery={unlockRecoveryVisible}
-          onImportWif={() => setImportModalOpen(true)}
-          onImportSeed={() => setImportSeedModalOpen(true)}
+          showRecovery={unreadableWallet || unlockRecoveryVisible}
+          onImportWif={openImportModal}
+          onImportSeed={openImportSeedModal}
           onCreateWallet={openCreateModal}
           onDeleteWallet={() => setDeleteModalOpen(true)}
         />
@@ -385,10 +404,10 @@ export function WalletPanel(props: WalletPanelProps) {
               <button type="button" className="ghost-button" onClick={openCreateModal} disabled={!hasWalletControls || isBusy}>
                 {t('firstRun.wallet.createReplacement')}
               </button>
-              <button type="button" className="ghost-button" onClick={() => setImportModalOpen(true)} disabled={!hasWalletControls || isBusy}>
+              <button type="button" className="ghost-button" onClick={openImportModal} disabled={!hasWalletControls || isBusy}>
                 {t('firstRun.wallet.importExistingWif')}
               </button>
-              <button type="button" className="ghost-button" onClick={() => setImportSeedModalOpen(true)} disabled={!hasWalletControls || isBusy}>
+              <button type="button" className="ghost-button" onClick={openImportSeedModal} disabled={!hasWalletControls || isBusy}>
                 {t('firstRun.wallet.importExistingSeed')}
               </button>
             </div>
@@ -409,7 +428,7 @@ export function WalletPanel(props: WalletPanelProps) {
               void setWalletActiveAccount(accountId)
             }}
             onOpenCreateAccount={() => setCreateAccountModalOpen(true)}
-            onOpenImportWif={() => setImportModalOpen(true)}
+            onOpenImportWif={openImportModal}
             onOpenRenameAccount={() => {
               const active = accounts.find((a) => a.id === activeWalletAccountId)
               if (active) openRenameModalForAccount(active)
@@ -437,7 +456,7 @@ export function WalletPanel(props: WalletPanelProps) {
               isBusy={walletActionLoading !== null}
               onOpenSend={() => openSendModal('send')}
               onOpenBurn={() => openSendModal('burn')}
-              onOpenImportWif={() => setImportModalOpen(true)}
+              onOpenImportWif={openImportModal}
             />
           )}
 
@@ -541,12 +560,13 @@ export function WalletPanel(props: WalletPanelProps) {
                   type="button"
                   className="primary-button"
                   onClick={() => {
-                    const importHandler = importWifReplacesVault && replaceWalletAccount ? replaceWalletAccount : importWalletAccount
+                    const importHandler = replacesExistingVault && replaceWalletAccount ? replaceWalletAccount : importWalletAccount
                     void importHandler(
                       walletImportPrivateKey,
                       walletImportPassword,
                       importPasswordConfirm,
-                      walletImportAccountName
+                      walletImportAccountName,
+                      importReplacementRevision || undefined
                     ).then((ok: boolean) => {
                       if (ok) closeImportModal()
                     })
@@ -631,7 +651,13 @@ export function WalletPanel(props: WalletPanelProps) {
                   type="button"
                   className="primary-button"
                   onClick={() => {
-                    void importWalletFromSeed(walletImportSeedPhrase, walletImportSeedPassword, importSeedPasswordConfirm).then((ok: boolean) => {
+                    void importWalletFromSeed(
+                      walletImportSeedPhrase,
+                      walletImportSeedPassword,
+                      importSeedPasswordConfirm,
+                      replacesExistingVault,
+                      seedReplacementRevision || undefined
+                    ).then((ok: boolean) => {
                       if (ok) closeImportSeedModal()
                     })
                   }}
@@ -724,7 +750,13 @@ export function WalletPanel(props: WalletPanelProps) {
                   className="primary-button"
                   onClick={() => {
                     setCreateAttempted(true)
-                    void createWalletAccount(createPassword, createPasswordConfirm, createWalletDraft).then((ok: boolean) => {
+                    void createWalletAccount(
+                      createPassword,
+                      createPasswordConfirm,
+                      createWalletDraft,
+                      replacesExistingVault,
+                      createReplacementRevision || undefined
+                    ).then((ok: boolean) => {
                       if (ok) closeCreateModal()
                     })
                   }}

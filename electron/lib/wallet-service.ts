@@ -12,6 +12,8 @@ import type {
   TelenoUnlockedWalletAccount,
   TelenoUnlockedWallet,
   TelenoWalletAccountSummary,
+  TelenoWalletFileInspection,
+  TelenoWalletFileState,
   WalletAddressInput,
   WalletAccountMutationResult,
   WalletCreateDerivedAccountInput,
@@ -64,13 +66,21 @@ import { deriveWalletAccountsFromSeed, walletDerivationPath } from './wallet-acc
 
 type WalletServiceDeps = {
   loadTelenoWalletFile: (network?: KoinosNetworkId, migrate?: boolean) => TelenoEncryptedWallet | null
+  telenoWalletFileState: (network?: KoinosNetworkId) => TelenoWalletFileState
+  inspectTelenoWalletFile: (network?: KoinosNetworkId) => TelenoWalletFileInspection
   telenoProducerWalletFilePath: (network?: KoinosNetworkId) => string
   currentUnlockedProducerWallet: (network?: KoinosNetworkId) => TelenoUnlockedWallet | null
   saveTelenoWallet: (
     privateKey: string,
     address: string,
     password: string,
-    options?: { seedPhrase?: string; derivationPath?: string; network?: KoinosNetworkId }
+    options?: {
+      seedPhrase?: string
+      derivationPath?: string
+      network?: KoinosNetworkId
+      replaceExisting?: boolean
+      expectedWalletRevision?: string
+    }
   ) => string
   deleteTelenoWallet: (network?: KoinosNetworkId) => boolean
   closeTelenoWalletSession: (network?: KoinosNetworkId) => string | null
@@ -273,15 +283,24 @@ export function createWalletService(deps: WalletServiceDeps) {
 
   async function walletOverview(input?: WalletRpcInput): Promise<WalletOverviewResult> {
     const network = walletNetwork(input)
-    const wallet = deps.loadTelenoWalletFile(network)
-    const accounts = deps.listWalletAccounts(network)
+    const inspection = deps.inspectTelenoWalletFile(network)
+    const wallet = inspection.wallet
+    const walletState = inspection.state
+    const accounts = walletState === 'ready' ? deps.listWalletAccounts(network) : []
     const activeAccount = activeWalletSummary(wallet, accounts)
+    const unreadable = walletState === 'unreadable'
     return {
-      ok: true,
-      output: wallet ? `Wallet vault stored for ${wallet.address}` : 'No wallet stored in Koinos One yet.',
+      ok: !unreadable,
+      output: unreadable
+        ? 'The local wallet vault exists but is unreadable. Its bytes were preserved; use Wallet recovery to delete it explicitly before importing or creating a replacement.'
+        : wallet
+          ? `Wallet vault stored for ${wallet.address}`
+          : 'No wallet stored in Koinos One yet.',
       rpcUrl: deps.resolveWalletRpcUrl(input),
       walletFilePath: deps.telenoProducerWalletFilePath(network),
-      walletExists: Boolean(wallet),
+      walletExists: walletState !== 'missing',
+      walletState,
+      walletRevision: inspection.revision,
       walletAddress: wallet?.address || null,
       walletCreatedAt: wallet?.createdAt || null,
       activeAccountId: activeAccount?.id || null,
@@ -324,6 +343,9 @@ export function createWalletService(deps: WalletServiceDeps) {
   async function walletImport(input?: WalletImportInput): Promise<WalletImportResult> {
     const network = walletNetwork(input)
     try {
+      if (deps.telenoWalletFileState(network) === 'unreadable') {
+        throw new Error('The existing wallet vault is unreadable and was preserved. Delete it explicitly from Wallet recovery before importing a replacement.')
+      }
       const privateKey = `${input?.privateKey || ''}`.trim()
       const password = `${input?.password || ''}`
       const seedPhrase = `${input?.seedPhrase || ''}`.trim()
@@ -335,7 +357,9 @@ export function createWalletService(deps: WalletServiceDeps) {
       const walletFilePath = deps.saveTelenoWallet(privateKey, address, password, {
         seedPhrase: seedPhrase || undefined,
         derivationPath: derivationPath || undefined,
-        network
+        network,
+        replaceExisting: input?.replaceExisting === true,
+        expectedWalletRevision: input?.expectedWalletRevision
       })
 
       const producerConfigPath = syncNonMainnetProducerRuntimeConfig(address, input, true)
@@ -729,6 +753,14 @@ export function createWalletService(deps: WalletServiceDeps) {
   async function walletUnlock(input?: WalletUnlockInput): Promise<WalletUnlockResult> {
     const network = walletNetwork(input)
     try {
+      if (deps.telenoWalletFileState(network) === 'unreadable') {
+        return {
+          ok: false,
+          output: 'The local wallet vault exists but is unreadable. Its bytes were preserved; use Wallet recovery to delete it explicitly before importing a replacement.',
+          walletAddress: null,
+          unlocked: false
+        }
+      }
       const walletFile = deps.loadTelenoWalletFile(network)
       if (!walletFile) {
         return {

@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file.
 
+## Unreleased
+
+### Fixed
+
+- Migrate wallet secrets only after successful authentication and preserve the
+  vault on failed migration.
+
 ## [1.2.0] - 2026-11-29
 
 ### Fixed
