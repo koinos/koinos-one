@@ -88,9 +88,11 @@ function service() {
     pob: { functions: { burn: record('pob.burn:onlyOperation', { operation: { burn: {} } }) } }
   }
   const addresses = contractsForNetwork('mainnet')
+  const unlockedWallet = { accounts: [account], activeAccountId: account.id }
   return createWalletService({
     loadTelenoWalletFile: () => ({ address: account.address }),
-    currentUnlockedProducerWallet: () => ({ accounts: [account], activeAccountId: account.id }),
+    currentUnlockedProducerWallet: () => unlockedWallet,
+    unlockTelenoWalletSession: (password: string) => password === 'synthetic-password' ? unlockedWallet : null,
     resolveWalletRpcUrl: () => 'http://synthetic.invalid/',
     loadContractWithFetchedAbi: async (_provider: unknown, id: string) => {
       if (id === addresses.koin) return contracts.koin as never
@@ -105,9 +107,9 @@ function service() {
 }
 
 const operations = [
-  { name: 'KOIN transfer', run: (wallet: ReturnType<typeof service>, dryRun: boolean, useFreeMana: boolean) => wallet.walletTransferKoin({ amount: 1, toAddress: 'synthetic-recipient', dryRun, useFreeMana }) },
-  { name: 'VHP transfer', run: (wallet: ReturnType<typeof service>, dryRun: boolean, useFreeMana: boolean) => wallet.walletTransferVhp({ amount: 1, toAddress: 'synthetic-recipient', dryRun, useFreeMana }) },
-  { name: 'burn', run: (wallet: ReturnType<typeof service>, dryRun: boolean, useFreeMana: boolean) => wallet.walletBurn({ amount: 1, targetAddress: 'synthetic-recipient', useProducerBurnAccount: false, dryRun, useFreeMana }) }
+  { name: 'KOIN transfer', run: (wallet: ReturnType<typeof service>, dryRun: boolean, useFreeMana: boolean) => wallet.walletTransferKoin({ amount: 1, toAddress: 'synthetic-recipient', password: 'synthetic-password', dryRun, useFreeMana }) },
+  { name: 'VHP transfer', run: (wallet: ReturnType<typeof service>, dryRun: boolean, useFreeMana: boolean) => wallet.walletTransferVhp({ amount: 1, toAddress: 'synthetic-recipient', password: 'synthetic-password', dryRun, useFreeMana }) },
+  { name: 'burn', run: (wallet: ReturnType<typeof service>, dryRun: boolean, useFreeMana: boolean) => wallet.walletBurn({ amount: 1, targetAddress: 'synthetic-recipient', password: 'synthetic-password', useProducerBurnAccount: false, dryRun, useFreeMana }) }
 ]
 
 beforeEach(() => { trace.calls.length = 0; trace.meterRc = '1000000000' })

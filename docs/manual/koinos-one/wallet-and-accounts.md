@@ -30,6 +30,10 @@ The `Wallet` tab can show:
 
 Watch-only accounts can monitor an address but cannot sign.
 
+An unlocked wallet locks after five minutes. Enter the wallet password again
+before revealing secrets or preparing a transfer or burn. Status refreshes do
+not extend the unlocked session.
+
 ## Create Or Import A Wallet
 
 To create a new wallet:

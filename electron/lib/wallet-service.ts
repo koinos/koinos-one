@@ -506,6 +506,16 @@ export function createWalletService(deps: WalletServiceDeps) {
 
   async function walletImportAccount(input?: WalletImportAccountInput): Promise<WalletAccountMutationResult> {
     const network = walletNetwork(input)
+    if (!deps.currentUnlockedProducerWallet(network)) {
+      return {
+        ok: false,
+        output: 'Unlock the wallet before importing another account.',
+        walletAddress: null,
+        activeAccountId: null,
+        account: null,
+        accounts: []
+      }
+    }
     try {
       const wallet = deps.loadTelenoWalletFile(network, false)
       if (!wallet) throw new Error('No wallet stored in Koinos One yet.')
@@ -641,11 +651,12 @@ export function createWalletService(deps: WalletServiceDeps) {
         }
       }
 
-      const unlockedWallet = deps.currentUnlockedProducerWallet(network)
+      const password = `${input?.password || ''}`
+      const unlockedWallet = password ? deps.unlockTelenoWalletSession(password, network) : null
       if (!unlockedWallet || unlockedWallet.address !== walletFile.address) {
         return {
           ok: false,
-          output: 'Unlock the wallet first to show the stored secrets.',
+          output: 'Enter the wallet password again to show stored secrets.',
           walletAddress: walletFile.address,
           accountId: walletFile.activeAccountId || null,
           accountName: null,
@@ -1203,8 +1214,8 @@ export function createWalletService(deps: WalletServiceDeps) {
 
     try {
       const password = `${input?.password || ''}`
-      const wallet = deps.currentUnlockedProducerWallet(network) || (password ? deps.unlockTelenoWalletSession(password, network) : null)
-      if (!wallet) return fail('Producer account is locked. Unlock it in the Producer tab.')
+      const wallet = password ? deps.unlockTelenoWalletSession(password, network) : null
+      if (!wallet) return fail('Enter the wallet password again to burn KOIN.')
       const signingAccount = resolveUnlockedWalletAccount(wallet, requestedAccountId)
       if (!signingAccount) return fail('Selected wallet account is not unlocked in this Koinos One session.')
       if (!signingAccount.privateKey) return fail('Selected wallet account is watch-only and cannot sign transactions.')
@@ -1405,8 +1416,8 @@ export function createWalletService(deps: WalletServiceDeps) {
 
     try {
       const password = `${input?.password || ''}`
-      const wallet = deps.currentUnlockedProducerWallet(network) || (password ? deps.unlockTelenoWalletSession(password, network) : null)
-      if (!wallet) return fail('Producer account is locked. Unlock it in the Wallet tab.')
+      const wallet = password ? deps.unlockTelenoWalletSession(password, network) : null
+      if (!wallet) return fail('Enter the wallet password again to transfer VHP.')
       const signingAccount = resolveUnlockedWalletAccount(wallet, requestedAccountId)
       if (!signingAccount) return fail('Selected wallet account is not unlocked in this Koinos One session.')
       if (!signingAccount.privateKey) return fail('Selected wallet account is watch-only and cannot sign transactions.')
@@ -1537,8 +1548,8 @@ export function createWalletService(deps: WalletServiceDeps) {
 
     try {
       const password = `${input?.password || ''}`
-      const wallet = deps.currentUnlockedProducerWallet(network) || (password ? deps.unlockTelenoWalletSession(password, network) : null)
-      if (!wallet) return fail('Producer account is locked. Unlock it in the Wallet tab.')
+      const wallet = password ? deps.unlockTelenoWalletSession(password, network) : null
+      if (!wallet) return fail('Enter the wallet password again to transfer KOIN.')
       const signingAccount = resolveUnlockedWalletAccount(wallet, requestedAccountId)
       if (!signingAccount) return fail('Selected wallet account is not unlocked in this Koinos One session.')
       if (!signingAccount.privateKey) return fail('Selected wallet account is watch-only and cannot sign transactions.')

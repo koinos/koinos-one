@@ -16,6 +16,8 @@ type WalletSecurityTabProps = {
   loading: boolean
   error: string | null
   revealed: WalletSecretsResult | null
+  password: string
+  onPasswordChange: (value: string) => void
   onReveal: () => void
   onCloseWallet: () => void
   onDeleteWallet: () => void
@@ -30,6 +32,8 @@ export function WalletSecurityTab(props: WalletSecurityTabProps) {
     loading,
     error,
     revealed,
+    password,
+    onPasswordChange,
     onReveal,
     onCloseWallet,
     onDeleteWallet
@@ -69,6 +73,10 @@ export function WalletSecurityTab(props: WalletSecurityTabProps) {
               {loading ? t('common.loading') : t('wallet.revealSecretsAction')}
             </button>
           </div>
+          {!isWatchOnly && activeAccount && <label className="wallet-create-password-field">
+            {t('wallet.reauthenticationPassword')}
+            <input className="wallet-create-password-input" type="password" autoComplete="off" value={password} onChange={(event) => onPasswordChange(event.target.value)} />
+          </label>}
 
           {!activeAccount && <p>{t('wallet.secretsNoAccount')}</p>}
 

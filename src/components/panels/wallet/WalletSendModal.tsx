@@ -7,6 +7,8 @@ type WalletSendModalProps = {
   hasWalletControls: boolean
   walletActionLoading: string | null
   walletError: string | null
+  password: string
+  onPasswordChange: (value: string) => void
   activeWalletCanSign: boolean
   activeWalletAddress: string
   nativeTokenSymbol: string
@@ -44,6 +46,8 @@ export function WalletSendModal(props: WalletSendModalProps) {
     hasWalletControls,
     walletActionLoading,
     walletError,
+    password,
+    onPasswordChange,
     activeWalletCanSign,
     activeWalletAddress,
     nativeTokenSymbol,
@@ -252,6 +256,10 @@ export function WalletSendModal(props: WalletSendModalProps) {
             </p>
           )}
           <div className="wallet-modal-actions">
+            <label className="wallet-create-password-field">
+              {t('wallet.reauthenticationPassword')}
+              <input className="wallet-create-password-input" type="password" autoComplete="off" value={password} onChange={(event) => onPasswordChange(event.target.value)} />
+            </label>
             <button type="button" className="ghost-button" onClick={onClose}>
               {t('common.cancel')}
             </button>

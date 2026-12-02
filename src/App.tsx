@@ -908,6 +908,16 @@ export function App() {
   }, [activeTab, dashboardSubtab, effectiveExplorerRpcUrl, firstRunSetupOpen, nodeSettings.network, walletRpcUrl])
 
   useEffect(() => {
+    if (!walletOverview?.unlocked || !getWalletBridge()?.overview) return
+    const timer = window.setInterval(() => {
+      void getWalletBridge()?.overview({ network: nodeSettings.network, rpcUrl: walletRpcUrl })
+        .then((result) => { if (result) setWalletOverview(result) })
+        .catch(() => { /* retain the current view on transient read failures */ })
+    }, 10_000)
+    return () => window.clearInterval(timer)
+  }, [walletOverview?.unlocked, nodeSettings.network, walletRpcUrl])
+
+  useEffect(() => {
     if (activeTab !== 'producer' && activeTab !== 'wallet' && !(activeTab === 'dashboard' && dashboardSubtab === 'forecast')) return
     if (!getTelenoNodeBridge()) return
     void refreshProducerProfile()
@@ -2951,7 +2961,7 @@ export function App() {
     }
   }
 
-  const registerNodeProducer = async (producerAddressOverride?: string) => {
+  const registerNodeProducer = async (producerAddressOverride?: string, password?: string) => {
     const bridge = getTelenoNodeBridge()
     if (!bridge?.producerRegister) return
 
@@ -2983,36 +2993,6 @@ export function App() {
       setNodeProducerError(null)
       setNodeError(null)
 
-      const balanceResult = await refreshProducerSigningWalletBalance(
-        signingWalletAddress || undefined,
-        activeWalletAccountId || undefined
-      )
-      const signerManaValue = balanceResult?.mana ? Number.parseFloat(balanceResult.mana) : null
-      const hasRegistrationMana =
-        balanceResult?.ok &&
-        signerManaValue !== null &&
-        Number.isFinite(signerManaValue) &&
-        signerManaValue >= 0.5
-
-      if (!hasRegistrationMana) {
-        if (!balanceResult?.ok) {
-          setNodeProducerError(
-            balanceResult
-              ? formatProducerWalletBalanceError(
-                  balanceResult.output || 'Could not load signing wallet balances',
-                  producerRpcUrl,
-                  language
-                )
-              : t('producer.signingWalletManaUnknown')
-          )
-        } else if (signerManaValue === null || !Number.isFinite(signerManaValue)) {
-          setNodeProducerError(t('producer.signingWalletManaUnknown'))
-        } else {
-          setNodeProducerError(t('producer.registerNeedsMana'))
-        }
-        return
-      }
-
       const result = await bridge.producerRegister({
         ...toNodeApiSettings(nodeSettings),
         rpcUrl: producerRpcUrl,
@@ -3020,7 +3000,8 @@ export function App() {
         signerAccountId,
         allowDelegatedSigner: producerAddressOverride ? false : producerAllowDelegatedSigner,
         persistConfig: true,
-        persistProfile: true
+        persistProfile: true,
+        password
       })
 
       setNodeProducerOverview(result.overview)
@@ -3375,7 +3356,7 @@ export function App() {
     }
   }
 
-  const showWalletSeed = async () => {
+  const showWalletSeed = async (password: string) => {
     const bridge = getWalletBridge()
     if (!bridge?.showSeed) {
       return {
@@ -3390,7 +3371,7 @@ export function App() {
     }
 
     try {
-      return await bridge.showSeed({ network: nodeSettings.network, baseDir: nodeSettings.baseDir })
+      return await bridge.showSeed({ network: nodeSettings.network, baseDir: nodeSettings.baseDir, password })
     } catch (error) {
       return {
         ok: false,
@@ -3610,7 +3591,8 @@ export function App() {
     name = ''
   ) => {
     if (!walletOverview?.walletExists || !walletOverview?.unlocked) {
-      return importProducerAccount(privateKey, password, confirmPassword)
+      setWalletError(t('wallet.addAccountRequiresUnlock', { action: t('wallet.importAccountAction') }))
+      return false
     }
 
     const bridge = getWalletBridge()
@@ -4003,7 +3985,7 @@ export function App() {
     }
   }
 
-  const transferWalletToken = async () => {
+  const transferWalletToken = async (password: string) => {
     const bridge = getWalletBridge()
     if (!bridge?.transferVhp || !bridge?.transferKoin) return
     const amount = Number.parseFloat(walletTransferAmountDraft)
@@ -4018,6 +4000,7 @@ export function App() {
           amount,
           accountId: activeWalletAccountId || undefined,
           useFreeMana: walletTransferUseFreeMana,
+          password,
           dryRun: walletTransferDryRun
         })
       }
@@ -4028,12 +4011,13 @@ export function App() {
         amount,
         accountId: activeWalletAccountId || undefined,
         useFreeMana: walletTransferUseFreeMana,
+        password,
         dryRun: walletTransferDryRun
       })
     }, { refreshProducer: true, refreshBalance: true })
   }
 
-  const burnKoinToVhp = async () => {
+  const burnKoinToVhp = async (password: string) => {
     const bridge = getWalletBridge()
     if (!bridge?.burn) return
     const percent = walletBurnPercentDraft.trim() ? Number.parseFloat(walletBurnPercentDraft) : undefined
@@ -4049,6 +4033,7 @@ export function App() {
         accountId: activeWalletAccountId || undefined,
         targetAddress,
         useFreeMana: walletBurnUseFreeMana,
+        password,
         useProducerBurnAccount: false
       })
     }, { refreshOverview: true, refreshProducer: true, refreshBalance: true })
@@ -5444,13 +5429,7 @@ export function App() {
       walletUnlockPassword={producerUnlockPassword}
       setWalletUnlockPassword={setProducerUnlockPassword}
       importWalletAccount={importWalletVaultAccount}
-      replaceWalletAccount={(
-        privateKey: string,
-        password: string,
-        confirmPassword: string,
-        _accountName?: string,
-        expectedWalletRevision?: string
-      ) => importProducerAccount(privateKey, password, confirmPassword, true, expectedWalletRevision)}
+      importRootWallet={importProducerAccount}
       importWalletFromSeed={importWalletFromSeed}
       createWalletAccount={createWalletAccount}
       generateWalletDraft={generateWalletDraft}
@@ -6467,6 +6446,8 @@ export function App() {
           producerAdvancedMode={producerAdvancedMode}
           nodeProducerAddressDraft={nodeProducerAddressDraft}
           signingWalletAddress={signingWalletAddress}
+          walletUnlocked={producerVaultUnlocked}
+          network={nodeSettings.network}
           refreshWalletOverview={refreshWalletOverview}
           refreshProducerSigningWalletBalance={refreshProducerSigningWalletBalance}
           hasNodeControls={hasNodeControls}

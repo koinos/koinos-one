@@ -1089,6 +1089,7 @@ export type WalletDeleteInput = WalletRpcInput
 
 export type WalletShowSeedInput = WalletRpcInput & {
   accountId?: string
+  password?: string
 }
 
 export type WalletSetActiveAccountResult = {
