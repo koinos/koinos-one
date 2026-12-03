@@ -50,6 +50,14 @@ Use placeholders in public material:
 Koinos One wallet files are local encrypted app data. Native backups do not
 include wallet files, producer private keys, or producer hot keys.
 
+New wallet secrets use AES-256-GCM with a fresh 32-byte salt and 16-byte IV per
+secret. The encryption key is derived with scrypt (descriptor version 1,
+N=131072, r=8, p=1, 32-byte key). Older PBKDF2-SHA256 secrets remain readable;
+after a correct password unlocks every stored secret, the wallet file is
+rewritten with scrypt protection in one atomic replacement. A failed unlock
+or migration leaves the existing wallet file in place. A password that is easy
+to guess can still expose a copied wallet file.
+
 Block production requires both runtime configuration and valid producer key
 alignment. Do not treat a running node as production-ready until the operator
 has verified database health, selected network, sync health, producer address,

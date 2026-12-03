@@ -5,9 +5,21 @@
 All notable changes to this project are documented in this file.
 
 
-<a id="version-1.2.1-dev.0"></a>
-<a id="v1.2.1-dev.0"></a>
-## [1.2.1-dev.0] - Unreleased
+<a id="version-1.2.1"></a>
+<a id="v1.2.1"></a>
+## [1.2.1] - 2026-12-03
+
+### Fixed
+
+- Migrate wallet secrets only after successful authentication and preserve the
+  vault on failed migration.
+- Require fresh authorization for secret actions, enforce wallet idle expiry, and keep failed producer pre-authentication local.
+
+### Upgrade and rollback
+
+- Before upgrading, retain a recoverable encrypted copy of the pre-upgrade
+  wallet vault. An earlier version may not open a migrated vault; rolling back
+  may require restoring that pre-upgrade copy.
 
 
 <a id="version-1.2.0"></a>

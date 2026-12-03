@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, pbkdf2Sync, randomBytes } from 'node:crypto'
+import { createCipheriv, createDecipheriv, createHash, pbkdf2Sync, randomBytes, scryptSync } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -27,7 +27,9 @@ import type {
   TelenoUnlockedWallet,
   TelenoUnlockedWalletAccount,
   TelenoWalletAccountKind,
-  TelenoWalletAccountSummary
+  TelenoWalletAccountSummary,
+  TelenoWalletFileInspection,
+  TelenoWalletFileState
 } from './main-types'
 import { sanitizePublicRpcUrls } from './node-paths'
 import { deriveWalletAccountFromPath, parseWalletDerivationIndex, walletDerivationPath } from './wallet-accounts'
@@ -71,12 +73,58 @@ type WalletAccountSecrets = {
   seedPhrase: string | null
 }
 
+type WalletSaveOptions = {
+  seedPhrase?: string
+  derivationPath?: string
+  network?: KoinosNetworkId
+  replaceExisting?: boolean
+  expectedWalletRevision?: string
+}
+
+type WalletFileSnapshot = {
+  state: TelenoWalletFileState
+  raw: Buffer | null
+  parsed: unknown | null
+  wallet: TelenoEncryptedWallet | null
+  needsStructuralMigration: boolean
+}
+
+type WalletCoordinationDatabase = {
+  exec: (source: string) => void
+  pragma: (source: string) => unknown
+  close: () => void
+}
+
+type WalletCoordinationDatabaseConstructor = new (
+  filename: string,
+  options?: { timeout?: number; nativeBinding?: string }
+) => WalletCoordinationDatabase
+
+type PublishedWalletFile = {
+  filePath: string
+  revision: string
+}
+
 type PublicRpcUrlsByNetwork = Record<KoinosNetworkId, string[]>
 
 const PUBLIC_RPC_NETWORKS: KoinosNetworkId[] = ['mainnet', 'testnet', 'custom']
 const TELENO_APP_PREFERENCES_FILE = 'app-preferences.v1.json'
 const TELENO_REMOTE_INVENTORY_FILE = 'remote-nodes.inventory.v1.json'
 const TELENO_REMOTE_RECEIPTS_FILE = 'remote-nodes.receipts.v1.json'
+export const WALLET_IDLE_LOCK_MS = 5 * 60 * 1000
+let cachedWalletCoordinationDatabase: WalletCoordinationDatabaseConstructor | undefined
+
+function walletCoordinationDatabase(): WalletCoordinationDatabaseConstructor {
+  if (!cachedWalletCoordinationDatabase) {
+    cachedWalletCoordinationDatabase = require('better-sqlite3') as WalletCoordinationDatabaseConstructor
+  }
+  return cachedWalletCoordinationDatabase
+}
+
+function isWalletCoordinationBusy(error: unknown): boolean {
+  const code = `${(error as { code?: unknown } | null)?.code || ''}`
+  return code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED'
+}
 
 function defaultAppPreferences(): TelenoAppPreferences {
   return {
@@ -224,11 +272,38 @@ function normalizeRemoteInventoryStoragePayload(input?: unknown): { ok: boolean;
   }
 }
 
-function decryptTelenoWalletSecret(secret: TelenoEncryptedSecret, password: string): string {
+const WALLET_SCRYPT_KDF = { name: 'scrypt', version: 1, N: 131072, r: 8, p: 1, keyLength: TELENO_KEY_LENGTH } as const
+const WALLET_SCRYPT_MAXMEM = 256 * 1024 * 1024
+
+function walletSecretKey(secret: TelenoEncryptedSecret, password: string): Buffer {
+  if (!secret || typeof secret !== 'object' || typeof secret.salt !== 'string' ||
+      !/^[0-9a-f]{64}$/i.test(secret.salt) || typeof secret.iv !== 'string' ||
+      !/^[0-9a-f]{32}$/i.test(secret.iv) || typeof secret.authTag !== 'string' ||
+      !/^[0-9a-f]{32}$/i.test(secret.authTag) || typeof secret.encrypted !== 'string' ||
+      !/^(?:[0-9a-f]{2})*$/i.test(secret.encrypted)) {
+    throw new Error('Invalid encrypted wallet secret.')
+  }
   const salt = Buffer.from(secret.salt, 'hex')
+  if (!Object.prototype.hasOwnProperty.call(secret, 'kdf')) {
+    return pbkdf2Sync(password, salt, TELENO_PBKDF2_ITERATIONS, TELENO_KEY_LENGTH, 'sha256')
+  }
+  const descriptor = secret.kdf
+  if (!descriptor || typeof descriptor !== 'object' ||
+      Object.keys(descriptor).sort().join(',') !== 'N,keyLength,name,p,r,version' ||
+      descriptor.name !== WALLET_SCRYPT_KDF.name || descriptor.version !== WALLET_SCRYPT_KDF.version ||
+      descriptor.N !== WALLET_SCRYPT_KDF.N || descriptor.r !== WALLET_SCRYPT_KDF.r ||
+      descriptor.p !== WALLET_SCRYPT_KDF.p || descriptor.keyLength !== WALLET_SCRYPT_KDF.keyLength) {
+    throw new Error('Unsupported wallet KDF parameters.')
+  }
+  return scryptSync(password, salt, TELENO_KEY_LENGTH, {
+    N: WALLET_SCRYPT_KDF.N, r: WALLET_SCRYPT_KDF.r, p: WALLET_SCRYPT_KDF.p, maxmem: WALLET_SCRYPT_MAXMEM
+  })
+}
+
+function decryptTelenoWalletSecret(secret: TelenoEncryptedSecret, password: string): string {
   const iv = Buffer.from(secret.iv, 'hex')
   const authTag = Buffer.from(secret.authTag, 'hex')
-  const key = pbkdf2Sync(password, salt, TELENO_PBKDF2_ITERATIONS, TELENO_KEY_LENGTH, 'sha256')
+  const key = walletSecretKey(secret, password)
   const decipher = createDecipheriv(TELENO_ENCRYPTION_ALGORITHM, key, iv)
   decipher.setAuthTag(authTag)
   let decrypted = decipher.update(secret.encrypted, 'hex', 'utf8')
@@ -239,7 +314,9 @@ function decryptTelenoWalletSecret(secret: TelenoEncryptedSecret, password: stri
 function encryptTelenoWalletSecret(value: string, password: string): TelenoEncryptedSecret {
   const salt = randomBytes(32)
   const iv = randomBytes(16)
-  const key = pbkdf2Sync(password, salt, TELENO_PBKDF2_ITERATIONS, TELENO_KEY_LENGTH, 'sha256')
+  const key = scryptSync(password, salt, TELENO_KEY_LENGTH, {
+    N: WALLET_SCRYPT_KDF.N, r: WALLET_SCRYPT_KDF.r, p: WALLET_SCRYPT_KDF.p, maxmem: WALLET_SCRYPT_MAXMEM
+  })
   const cipher = createCipheriv(TELENO_ENCRYPTION_ALGORITHM, key, iv)
   let encrypted = cipher.update(value, 'utf8', 'hex')
   encrypted += cipher.final('hex')
@@ -248,8 +325,52 @@ function encryptTelenoWalletSecret(value: string, password: string): TelenoEncry
     encrypted,
     salt: salt.toString('hex'),
     iv: iv.toString('hex'),
-    authTag: authTag.toString('hex')
+    authTag: authTag.toString('hex'),
+    kdf: { ...WALLET_SCRYPT_KDF }
   }
+}
+
+function prepareWalletMigration(wallet: TelenoEncryptedWallet, password: string): {
+  wallet: TelenoEncryptedWallet
+  changed: boolean
+  authenticatedPlaintext: ReadonlyMap<TelenoEncryptedSecret, string>
+} {
+  const allSecrets = [wallet.encryptedSeedPhrase, wallet.encryptedKey, ...(wallet.accounts || []).map((account) => account.encryptedKey)]
+    .filter((secret): secret is TelenoEncryptedSecret => Boolean(secret))
+  if ((wallet.accounts || []).some((account) =>
+    account.kind !== 'watch-only' && !account.encryptedKey && !(wallet.encryptedSeedPhrase && account.derivationPath))) {
+    throw new Error('Wallet account has no recoverable secret.')
+  }
+
+  // Authenticate every stored secret before generating any replacement ciphertext.
+  const plaintext = new Map<TelenoEncryptedSecret, string>()
+  for (const secret of allSecrets) plaintext.set(secret, decryptTelenoWalletSecret(secret, password))
+
+  const activeAccount = (wallet.accounts || []).find((account) => account.id === wallet.activeAccountId) || wallet.accounts?.[0]
+  if (wallet.encryptedKey && (!activeAccount?.encryptedKey ||
+      plaintext.get(wallet.encryptedKey) !== plaintext.get(activeAccount.encryptedKey))) {
+    throw new Error('Wallet compatibility key does not match the active account.')
+  }
+
+  const replacement = (secret: TelenoEncryptedSecret | null | undefined): TelenoEncryptedSecret | null => {
+    if (!secret) return null
+    return Object.prototype.hasOwnProperty.call(secret, 'kdf')
+      ? secret
+      : encryptTelenoWalletSecret(plaintext.get(secret)!, password)
+  }
+  const changed = allSecrets.some((secret) => !Object.prototype.hasOwnProperty.call(secret, 'kdf'))
+  if (!changed) return { wallet, changed: false, authenticatedPlaintext: plaintext }
+
+  const accounts = (wallet.accounts || []).map((account) => ({ ...account, encryptedKey: replacement(account.encryptedKey) }))
+  const migrated: TelenoEncryptedWallet = {
+    ...wallet,
+    accounts,
+    encryptedSeedPhrase: replacement(wallet.encryptedSeedPhrase)
+  }
+  // The top-level key is a compatibility alias for the active account.
+  const active = accounts.find((account) => account.id === wallet.activeAccountId) || accounts[0]
+  migrated.encryptedKey = active?.encryptedKey ?? null
+  return { wallet: migrated, changed: true, authenticatedPlaintext: plaintext }
 }
 
 function accountSummary(account: TelenoEncryptedWalletAccount, activeAccountId: string | null): TelenoWalletAccountSummary {
@@ -279,6 +400,18 @@ function createWalletAccountId(kind: TelenoWalletAccountKind): string {
   return `acc_${kind}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
 }
 
+function stableLegacyWalletAccountId(input: {
+  address: string
+  kind: TelenoWalletAccountKind
+  derivationPath: string | null
+}): string {
+  const digest = createHash('sha256')
+    .update(JSON.stringify(input))
+    .digest('hex')
+    .slice(0, 24)
+  return `acc_legacy_${digest}`
+}
+
 function nextDefaultAccountName(accounts: TelenoEncryptedWalletAccount[], kind: TelenoWalletAccountKind): string {
   if (kind === 'derived') {
     const maxIndex = accounts
@@ -298,6 +431,7 @@ function nextDefaultAccountName(accounts: TelenoEncryptedWalletAccount[], kind: 
 
 function sanitizeWalletAccount(value: unknown): TelenoEncryptedWalletAccount | null {
   const parsed = value as Partial<TelenoEncryptedWalletAccount> | null
+  if (parsed?.encryptedKey != null && (typeof parsed.encryptedKey !== 'object' || Array.isArray(parsed.encryptedKey))) return null
   const id = `${parsed?.id || ''}`.trim()
   const name = `${parsed?.name || ''}`.trim()
   const kind = `${parsed?.kind || ''}`.trim() as TelenoWalletAccountKind
@@ -328,21 +462,29 @@ function sanitizeWalletAccount(value: unknown): TelenoEncryptedWalletAccount | n
 }
 
 function normalizeWalletFilePayload(parsed: unknown): TelenoEncryptedWallet | null {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
   const legacy = parsed as Partial<TelenoEncryptedWallet> | null
   const nowIso = new Date().toISOString()
+  if (legacy?.version !== undefined && legacy.version !== 1 && legacy.version !== 2) return null
+  if (legacy?.encryptedKey != null && (typeof legacy.encryptedKey !== 'object' || Array.isArray(legacy.encryptedKey))) return null
+  if (legacy?.encryptedSeedPhrase != null && (typeof legacy.encryptedSeedPhrase !== 'object' || Array.isArray(legacy.encryptedSeedPhrase))) return null
 
-  const accounts = Array.isArray(legacy?.accounts)
-    ? legacy.accounts.map((account) => sanitizeWalletAccount(account)).filter((account): account is TelenoEncryptedWalletAccount => Boolean(account))
-    : []
-
-  if (accounts.length > 0) {
+  if (legacy?.version === 2) {
+    if (!Array.isArray(legacy.accounts) || legacy.accounts.length === 0) return null
+    const accounts = legacy.accounts
+      .map((account) => sanitizeWalletAccount(account))
+      .filter((account): account is TelenoEncryptedWalletAccount => Boolean(account))
+    if (accounts.length !== legacy.accounts.length) return null
     const activeAccountId = `${legacy?.activeAccountId || ''}`.trim() || accounts[0].id
     const activeAccount = accounts.find((account) => account.id === activeAccountId) || accounts[0]
 
     return {
       version: 2,
       address: activeAccount.address,
-      encryptedKey: activeAccount.encryptedKey ?? null,
+      encryptedKey:
+        legacy?.encryptedKey && typeof legacy.encryptedKey === 'object'
+          ? (legacy.encryptedKey as TelenoEncryptedSecret)
+          : activeAccount.encryptedKey ?? null,
       encryptedSeedPhrase:
         legacy?.encryptedSeedPhrase && typeof legacy.encryptedSeedPhrase === 'object'
           ? (legacy.encryptedSeedPhrase as TelenoEncryptedSecret)
@@ -354,6 +496,10 @@ function normalizeWalletFilePayload(parsed: unknown): TelenoEncryptedWallet | nu
       updatedAt: typeof legacy?.updatedAt === 'string' && legacy.updatedAt ? legacy.updatedAt : nowIso
     }
   }
+
+  // Only the supported flat v1/untagged shape may be normalized as legacy.
+  // A declared v2 payload is never allowed to fall through to this parser.
+  if (Object.prototype.hasOwnProperty.call(legacy, 'accounts')) return null
 
   const address = `${legacy?.address || ''}`.trim()
   const encryptedKey =
@@ -371,8 +517,16 @@ function normalizeWalletFilePayload(parsed: unknown): TelenoEncryptedWallet | nu
         ? walletDerivationPath(0)
         : null
   const createdAt = typeof legacy?.createdAt === 'string' && legacy.createdAt ? legacy.createdAt : nowIso
+  const encryptedSeedPhrase =
+    legacy?.encryptedSeedPhrase && typeof legacy.encryptedSeedPhrase === 'object'
+      ? (legacy.encryptedSeedPhrase as TelenoEncryptedSecret)
+      : null
   const legacyAccount: TelenoEncryptedWalletAccount = {
-    id: createWalletAccountId(hasSeedPhrase ? 'derived' : 'imported-wif'),
+    id: stableLegacyWalletAccountId({
+      address,
+      kind: hasSeedPhrase ? 'derived' : 'imported-wif',
+      derivationPath
+    }),
     name: hasSeedPhrase ? 'Account 1' : 'Imported Account 1',
     kind: hasSeedPhrase ? 'derived' : 'imported-wif',
     address,
@@ -386,10 +540,7 @@ function normalizeWalletFilePayload(parsed: unknown): TelenoEncryptedWallet | nu
     version: 2,
     address,
     encryptedKey,
-    encryptedSeedPhrase:
-      legacy?.encryptedSeedPhrase && typeof legacy.encryptedSeedPhrase === 'object'
-        ? (legacy.encryptedSeedPhrase as TelenoEncryptedSecret)
-        : null,
+    encryptedSeedPhrase,
     seedDerivationPath: derivationPath,
     activeAccountId: legacyAccount.id,
     accounts: [legacyAccount],
@@ -425,14 +576,24 @@ function syncWalletCompatibilityFields(wallet: TelenoEncryptedWallet): TelenoEnc
   }
 }
 
-function unlockedWalletFromFile(wallet: TelenoEncryptedWallet, password: string): TelenoUnlockedWallet {
-  const seedPhrase = wallet.encryptedSeedPhrase ? decryptTelenoWalletSecret(wallet.encryptedSeedPhrase, password) : null
+function unlockedWalletFromFile(
+  wallet: TelenoEncryptedWallet,
+  password: string,
+  authenticatedPlaintext?: ReadonlyMap<TelenoEncryptedSecret, string>
+): TelenoUnlockedWallet {
+  const decrypt = (secret: TelenoEncryptedSecret): string => {
+    if (!authenticatedPlaintext) return decryptTelenoWalletSecret(secret, password)
+    const value = authenticatedPlaintext.get(secret)
+    if (value === undefined) throw new Error('Wallet secret was not authenticated.')
+    return value
+  }
+  const seedPhrase = wallet.encryptedSeedPhrase ? decrypt(wallet.encryptedSeedPhrase) : null
   const accounts: TelenoUnlockedWalletAccount[] = (wallet.accounts || []).map((account) => {
     let privateKey: string | null = null
 
     if (account.kind !== 'watch-only') {
       if (account.encryptedKey) {
-        privateKey = decryptTelenoWalletSecret(account.encryptedKey, password)
+        privateKey = decrypt(account.encryptedKey)
       } else if (seedPhrase && account.derivationPath) {
         privateKey = deriveWalletAccountFromPath(seedPhrase, account.derivationPath).privateKeyWif
       }
@@ -501,7 +662,11 @@ function isWatchOnlyVaultWithoutSecrets(parsed: unknown): boolean {
   return wallet.accounts.some((account) => account.id === wallet.activeAccountId && account.address === wallet.address)
 }
 
-function assertVaultAcceptsImportPassword(wallet: TelenoEncryptedWallet, parsed: unknown, password: string): void {
+function authenticateVaultForImport(
+  wallet: TelenoEncryptedWallet,
+  parsed: unknown,
+  password: string
+): TelenoUnlockedWallet {
   const secrets = [
     wallet.encryptedSeedPhrase,
     wallet.encryptedKey,
@@ -510,11 +675,13 @@ function assertVaultAcceptsImportPassword(wallet: TelenoEncryptedWallet, parsed:
 
   if (secrets.length === 0) {
     // Check the stored record because normalization can discard malformed accounts and secret fields.
-    if (isWatchOnlyVaultWithoutSecrets(parsed)) return
+    if (isWatchOnlyVaultWithoutSecrets(parsed)) return unlockedWalletFromFile(wallet, password)
     throw new Error('Could not import the wallet account.')
   }
   try {
-    for (const secret of secrets) decryptTelenoWalletSecret(secret, password)
+    const authenticatedPlaintext = new Map<TelenoEncryptedSecret, string>()
+    for (const secret of secrets) authenticatedPlaintext.set(secret, decryptTelenoWalletSecret(secret, password))
+    return unlockedWalletFromFile(wallet, password, authenticatedPlaintext)
   } catch {
     throw new Error('Could not import the wallet account.')
   }
@@ -523,6 +690,25 @@ function assertVaultAcceptsImportPassword(wallet: TelenoEncryptedWallet, parsed:
 export function createTelenoStorage(userDataPath: string) {
   let unlockedWallet: TelenoUnlockedWallet | null = null
   let unlockedWalletNetwork: KoinosNetworkId | null = null
+  let unlockedWalletRevision: string | null = null
+  let walletIdleDeadline = 0
+  let walletIdleTimer: ReturnType<typeof setTimeout> | null = null
+
+  const clearWalletSession = () => {
+    if (walletIdleTimer) clearTimeout(walletIdleTimer)
+    walletIdleTimer = null
+    walletIdleDeadline = 0
+    unlockedWallet = null
+    unlockedWalletNetwork = null
+    unlockedWalletRevision = null
+  }
+
+  const startWalletSessionDeadline = () => {
+    if (walletIdleTimer) clearTimeout(walletIdleTimer)
+    walletIdleDeadline = Date.now() + WALLET_IDLE_LOCK_MS
+    walletIdleTimer = setTimeout(clearWalletSession, WALLET_IDLE_LOCK_MS)
+    walletIdleTimer.unref?.()
+  }
 
   const scopedSecureStoragePath = (network?: KoinosNetworkId) => {
     if (!network) return secureStoragePath(userDataPath)
@@ -545,10 +731,17 @@ export function createTelenoStorage(userDataPath: string) {
     network ? normalizeKoinosNetworkId(network) : null
 
   const getUnlockedWalletForNetwork = (network?: KoinosNetworkId): TelenoUnlockedWallet | null => {
+    if (unlockedWallet && Date.now() >= walletIdleDeadline) clearWalletSession()
     const requestedNetwork = requestedWalletNetwork(network)
     if (!requestedNetwork) return unlockedWallet
     if (unlockedWalletNetwork !== requestedNetwork) return null
     return unlockedWallet
+  }
+
+  const clearUnlockedWalletForNetwork = (network?: KoinosNetworkId): void => {
+    const requestedNetwork = requestedWalletNetwork(network)
+    if (requestedNetwork && unlockedWalletNetwork !== requestedNetwork) return
+    clearWalletSession()
   }
 
   const loadAppPreferences = (): TelenoAppPreferencesResult => {
@@ -610,14 +803,140 @@ export function createTelenoStorage(userDataPath: string) {
     }
   }
 
-  const writeWalletFile = (wallet: TelenoEncryptedWallet, network?: KoinosNetworkId): string => {
+  const readWalletFileSnapshot = (network?: KoinosNetworkId): WalletFileSnapshot => {
+    const filePath = producerWalletFilePath(network)
+    let raw: Buffer
+    try {
+      raw = fs.readFileSync(filePath)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return { state: 'missing', raw: null, parsed: null, wallet: null, needsStructuralMigration: false }
+      }
+      return { state: 'unreadable', raw: null, parsed: null, wallet: null, needsStructuralMigration: false }
+    }
+
+    try {
+      const parsed = JSON.parse(raw.toString('utf8')) as { version?: unknown; accounts?: unknown }
+      const wallet = normalizeWalletFilePayload(parsed)
+      if (!wallet) return { state: 'unreadable', raw, parsed, wallet: null, needsStructuralMigration: false }
+      return {
+        state: 'ready',
+        raw,
+        parsed,
+        wallet,
+        needsStructuralMigration: parsed.version !== 2 || !Array.isArray(parsed.accounts)
+      }
+    } catch {
+      return { state: 'unreadable', raw, parsed: null, wallet: null, needsStructuralMigration: false }
+    }
+  }
+
+  const walletSnapshotRevision = (snapshot: WalletFileSnapshot): string | null =>
+    snapshot.state === 'ready' && snapshot.raw
+      ? createHash('sha256').update(snapshot.raw).digest('hex')
+      : null
+
+  const inspectWalletFile = (network?: KoinosNetworkId): TelenoWalletFileInspection => {
+    const snapshot = readWalletFileSnapshot(network)
+    return {
+      state: snapshot.state,
+      wallet: snapshot.wallet,
+      revision: walletSnapshotRevision(snapshot)
+    }
+  }
+
+  const unreadableWalletError = () =>
+    new Error('The existing wallet vault is unreadable and has been preserved. Delete it explicitly from Wallet recovery before importing or creating a replacement.')
+
+  const assertWalletSaveTarget = (snapshot: WalletFileSnapshot, options?: WalletSaveOptions): void => {
+    if (snapshot.state === 'unreadable') throw unreadableWalletError()
+    if (options?.replaceExisting) {
+      const expectedRevision = `${options.expectedWalletRevision || ''}`.trim().toLowerCase()
+      const actualRevision = walletSnapshotRevision(snapshot)
+      if (!/^[0-9a-f]{64}$/.test(expectedRevision) || snapshot.state !== 'ready' || actualRevision !== expectedRevision) {
+        throw new Error('The wallet vault approved for replacement is no longer current. Its bytes and session were preserved. Close and reopen the replacement dialog, then confirm again.')
+      }
+      return
+    }
+    if (snapshot.state !== 'missing') {
+      throw new Error('A wallet vault now exists and was preserved. Close and reopen the replacement dialog, then explicitly confirm replacement.')
+    }
+  }
+
+  const assertWalletSnapshotCurrent = (snapshot: WalletFileSnapshot, network?: KoinosNetworkId): void => {
+    const filePath = producerWalletFilePath(network)
+    let current: Buffer | null
+    try {
+      current = fs.readFileSync(filePath)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        current = null
+      } else {
+        throw new Error('Could not verify the current wallet vault before publication. Retry after checking the local vault.')
+      }
+    }
+
+    if (snapshot.state === 'unreadable') throw unreadableWalletError()
+    const unchanged = snapshot.state === 'missing'
+      ? current === null
+      : Boolean(current && snapshot.raw && current.equals(snapshot.raw))
+    if (!unchanged) {
+      throw new Error('The wallet vault changed while this operation was in progress. The newer vault was preserved; retry the operation.')
+    }
+  }
+
+  const withWalletFileLock = <T>(network: KoinosNetworkId | undefined, action: () => T): T => {
     ensureSecureStorageDir(network)
+    const coordinationPath = `${producerWalletFilePath(network)}.coordination.sqlite3`
+    let database: WalletCoordinationDatabase | null = null
+    let transactionOpen = false
+    try {
+      const Database = walletCoordinationDatabase()
+      const nativeBinding = `${process.env.TELENO_ELECTRON_BETTER_SQLITE3_BINDING || ''}`.trim()
+      database = new Database(coordinationPath, nativeBinding ? { timeout: 0, nativeBinding } : { timeout: 0 })
+      database.pragma('busy_timeout = 0')
+      fs.chmodSync(coordinationPath, 0o600)
+      database.exec('BEGIN IMMEDIATE')
+      transactionOpen = true
+      return action()
+    } catch (error) {
+      if (isWalletCoordinationBusy(error)) {
+        throw new Error('The wallet vault is being updated by another process. Retry the operation after it finishes.')
+      }
+      throw error
+    } finally {
+      if (database) {
+        if (transactionOpen) {
+          try {
+            database.exec('ROLLBACK')
+          } catch {
+            // Closing the connection still releases its process-owned lock.
+          }
+        }
+        try {
+          database.close()
+        } catch {
+          // Process exit remains the final release boundary for this native lock.
+        }
+      }
+    }
+  }
+
+  const writeWalletFileLocked = (
+    wallet: TelenoEncryptedWallet,
+    snapshot: WalletFileSnapshot,
+    network?: KoinosNetworkId
+  ): PublishedWalletFile => {
     const normalized = syncWalletCompatibilityFields(wallet)
     const filePath = producerWalletFilePath(network)
     const tempPath = `${filePath}.tmp-${process.pid}-${Date.now()}`
+    const serialized = Buffer.from(JSON.stringify(normalized, null, 2))
 
     try {
-      fs.writeFileSync(tempPath, JSON.stringify(normalized, null, 2), { mode: 0o600 })
+      fs.writeFileSync(tempPath, serialized, { mode: 0o600 })
+      // Keep the compare immediately adjacent to the atomic replacement. Normal
+      // writers hold the same lock, and a stale snapshot never reaches rename.
+      assertWalletSnapshotCurrent(snapshot, network)
       fs.renameSync(tempPath, filePath)
     } finally {
       if (fs.existsSync(tempPath)) {
@@ -629,7 +948,69 @@ export function createTelenoStorage(userDataPath: string) {
       }
     }
 
-    return filePath
+    return {
+      filePath,
+      revision: createHash('sha256').update(serialized).digest('hex')
+    }
+  }
+
+  const publishWalletFile = (
+    wallet: TelenoEncryptedWallet,
+    snapshot: WalletFileSnapshot,
+    network?: KoinosNetworkId,
+    onCommit?: (revision: string) => void
+  ): string => withWalletFileLock(network, () => {
+    const published = writeWalletFileLocked(wallet, snapshot, network)
+    onCommit?.(published.revision)
+    return published.filePath
+  })
+
+  const verifyWalletSnapshot = (
+    snapshot: WalletFileSnapshot,
+    network?: KoinosNetworkId,
+    onVerified?: (revision: string) => void
+  ): void => withWalletFileLock(network, () => {
+    assertWalletSnapshotCurrent(snapshot, network)
+    const revision = walletSnapshotRevision(snapshot)
+    if (!revision) throw new Error('Could not bind the unlocked session to the current wallet vault.')
+    onVerified?.(revision)
+  })
+
+  const getBoundUnlockedWalletForSnapshot = (
+    snapshot: WalletFileSnapshot,
+    network?: KoinosNetworkId
+  ): TelenoUnlockedWallet | null => {
+    const scopedUnlockedWallet = getUnlockedWalletForNetwork(network)
+    if (!scopedUnlockedWallet) return null
+    const snapshotRevision = walletSnapshotRevision(snapshot)
+    if (!snapshotRevision || snapshotRevision !== unlockedWalletRevision) {
+      clearUnlockedWalletForNetwork(network)
+      throw new Error('The wallet vault changed after this session was unlocked. Its current bytes were preserved. Unlock the wallet again before making this change.')
+    }
+    return scopedUnlockedWallet
+  }
+
+  const prospectiveAuthenticatedImportSession = (
+    authenticatedWallet: TelenoUnlockedWallet,
+    snapshot: WalletFileSnapshot,
+    network?: KoinosNetworkId
+  ): TelenoUnlockedWallet | null => {
+    const scopedUnlockedWallet = getUnlockedWalletForNetwork(network)
+    if (!scopedUnlockedWallet) return null
+    const snapshotRevision = walletSnapshotRevision(snapshot)
+    if (!snapshotRevision) {
+      clearUnlockedWalletForNetwork(network)
+      throw new Error('The current wallet vault could not be authenticated for import.')
+    }
+    return authenticatedWallet
+  }
+
+  const preserveCurrentOrClearStaleUnlockedWallet = (network?: KoinosNetworkId): void => {
+    if (!getUnlockedWalletForNetwork(network)) return
+    const currentRevision = walletSnapshotRevision(readWalletFileSnapshot(network))
+    if (!currentRevision || currentRevision !== unlockedWalletRevision) {
+      clearUnlockedWalletForNetwork(network)
+    }
   }
 
   const loadPublicRpcConfig = (): PublicRpcConfigResult => {
@@ -842,28 +1223,13 @@ export function createTelenoStorage(userDataPath: string) {
     }
   }
 
-  const readWalletFile = (network?: KoinosNetworkId, migrate = true) => {
-    const walletFilePath = producerWalletFilePath(network)
-    if (!fs.existsSync(walletFilePath)) return null
-
-    try {
-      const raw = fs.readFileSync(walletFilePath, 'utf8')
-      const parsed: unknown = JSON.parse(raw)
-      const normalized = normalizeWalletFilePayload(parsed)
-      if (!normalized) return null
-
-      if (migrate && (normalized.version !== 2 || !Array.isArray((parsed as { accounts?: unknown }).accounts))) {
-        writeWalletFile(normalized, network)
-      }
-
-      return { wallet: normalized, parsed }
-    } catch {
-      return null
-    }
+  // A wallet read cannot migrate encrypted material without authenticating its password.
+  const loadWalletFile = (network?: KoinosNetworkId, _migrate = true): TelenoEncryptedWallet | null => {
+    return readWalletFileSnapshot(network).wallet
   }
 
-  const loadWalletFile = (network?: KoinosNetworkId, migrate = true): TelenoEncryptedWallet | null =>
-    readWalletFile(network, migrate)?.wallet ?? null
+  const walletFileState = (network?: KoinosNetworkId): TelenoWalletFileState =>
+    readWalletFileSnapshot(network).state
 
   const loadProducerProfile = (network?: KoinosNetworkId): TelenoProducerProfile | null => {
     const requestedNetwork = requestedWalletNetwork(network)
@@ -924,30 +1290,49 @@ export function createTelenoStorage(userDataPath: string) {
     return true
   }
 
-  const loadWallet = (password: string, network?: KoinosNetworkId): TelenoUnlockedWallet | null => {
-    const wallet = loadWalletFile(network)
-    if (!wallet) return null
-    return unlockedWalletFromFile(wallet, password)
-  }
+  const loadAuthenticatedWallet = (
+    password: string,
+    network: KoinosNetworkId | undefined,
+    installSession: boolean
+  ): TelenoUnlockedWallet | null => {
+    const snapshot = readWalletFileSnapshot(network)
+    if (snapshot.state === 'missing') return null
+    if (snapshot.state === 'unreadable' || !snapshot.wallet) throw unreadableWalletError()
 
-  const unlockWalletSession = (password: string, network?: KoinosNetworkId): TelenoUnlockedWallet | null => {
+    const prepared = prepareWalletMigration(snapshot.wallet, password)
+    // Authenticate and decrypt the exact bytes captured by this snapshot. No reread
+    // may silently substitute a different vault before publication or session install.
+    const unlocked = unlockedWalletFromFile(snapshot.wallet, password, prepared.authenticatedPlaintext)
     const requestedNetwork = requestedWalletNetwork(network)
-    const wallet = loadWallet(password, requestedNetwork ?? undefined)
-    if (!wallet) return null
-    unlockedWallet = wallet
-    unlockedWalletNetwork = requestedNetwork
-    return wallet
+    const install = installSession
+      ? (revision: string) => {
+          unlockedWallet = unlocked
+          unlockedWalletNetwork = requestedNetwork
+          unlockedWalletRevision = revision
+          startWalletSessionDeadline()
+        }
+      : undefined
+
+    if (prepared.changed || snapshot.needsStructuralMigration) {
+      publishWalletFile(prepared.wallet, snapshot, network, install)
+    } else {
+      verifyWalletSnapshot(snapshot, network, install)
+    }
+    return unlocked
   }
 
-  const saveWallet = (
+  const loadWallet = (password: string, network?: KoinosNetworkId): TelenoUnlockedWallet | null =>
+    loadAuthenticatedWallet(password, network, false)
+
+  const unlockWalletSession = (password: string, network?: KoinosNetworkId): TelenoUnlockedWallet | null =>
+    loadAuthenticatedWallet(password, network, true)
+
+  const saveWalletAgainstSnapshot = (
     privateKey: string,
     address: string,
     password: string,
-    options?: {
-      seedPhrase?: string
-      derivationPath?: string
-      network?: KoinosNetworkId
-    }
+    snapshot: WalletFileSnapshot,
+    options?: WalletSaveOptions
   ): string => {
     const requestedNetwork = requestedWalletNetwork(options?.network)
     const seedPhrase = `${options?.seedPhrase || ''}`.trim()
@@ -974,27 +1359,45 @@ export function createTelenoStorage(userDataPath: string) {
       createdAt,
       updatedAt: createdAt
     }
-    const walletFilePath = writeWalletFile(payload, requestedNetwork ?? undefined)
-    unlockedWallet = unlockedWalletFromFile(payload, password)
-    unlockedWalletNetwork = requestedNetwork
-    return walletFilePath
+    const unlocked = unlockedWalletFromFile(payload, password)
+    return publishWalletFile(payload, snapshot, requestedNetwork ?? undefined, (revision) => {
+      unlockedWallet = unlocked
+      unlockedWalletNetwork = requestedNetwork
+      unlockedWalletRevision = revision
+      startWalletSessionDeadline()
+    })
+  }
+
+  const saveWallet = (
+    privateKey: string,
+    address: string,
+    password: string,
+    options?: WalletSaveOptions
+  ): string => {
+    const requestedNetwork = requestedWalletNetwork(options?.network)
+    const snapshot = readWalletFileSnapshot(requestedNetwork ?? undefined)
+    assertWalletSaveTarget(snapshot, options)
+    return saveWalletAgainstSnapshot(privateKey, address, password, snapshot, options)
   }
 
   const deleteWallet = (network?: KoinosNetworkId): boolean => {
     const requestedNetwork = requestedWalletNetwork(network)
-    const walletFilePath = producerWalletFilePath(requestedNetwork ?? undefined)
-    if (!fs.existsSync(walletFilePath)) return false
-    fs.unlinkSync(walletFilePath)
-    try {
-      clearProducerProfile(requestedNetwork ?? undefined)
-    } catch {
-      // best effort
-    }
-    if (!requestedNetwork || unlockedWalletNetwork === requestedNetwork) {
-      unlockedWallet = null
-      unlockedWalletNetwork = null
-    }
-    return true
+    let deleted = false
+    withWalletFileLock(requestedNetwork ?? undefined, () => {
+      const walletFilePath = producerWalletFilePath(requestedNetwork ?? undefined)
+      if (!fs.existsSync(walletFilePath)) return
+      fs.unlinkSync(walletFilePath)
+      deleted = true
+      try {
+        clearProducerProfile(requestedNetwork ?? undefined)
+      } catch {
+        // best effort
+      }
+      if (!requestedNetwork || unlockedWalletNetwork === requestedNetwork) {
+        clearUnlockedWalletForNetwork(requestedNetwork ?? undefined)
+      }
+    })
+    return deleted
   }
 
   const closeWalletSession = (network?: KoinosNetworkId): string | null => {
@@ -1002,8 +1405,7 @@ export function createTelenoStorage(userDataPath: string) {
     const scopedUnlockedWallet = getUnlockedWalletForNetwork(requestedNetwork ?? undefined)
     const walletAddress = scopedUnlockedWallet?.address || loadWalletFile(requestedNetwork ?? undefined)?.address || null
     if (!requestedNetwork || unlockedWalletNetwork === requestedNetwork) {
-      unlockedWallet = null
-      unlockedWalletNetwork = null
+      clearUnlockedWalletForNetwork(requestedNetwork ?? undefined)
     }
     return walletAddress
   }
@@ -1027,34 +1429,41 @@ export function createTelenoStorage(userDataPath: string) {
   }
 
   const setActiveWalletAccount = (accountId: string, network?: KoinosNetworkId): TelenoWalletAccountSummary | null => {
-    const wallet = loadWalletFile(network)
+    const snapshot = readWalletFileSnapshot(network)
+    if (snapshot.state === 'unreadable') throw unreadableWalletError()
+    const wallet = snapshot.wallet
     const account = findWalletAccount(wallet, accountId)
     if (!wallet || !account) return null
+    const scopedUnlockedWallet = getBoundUnlockedWalletForSnapshot(snapshot, network)
     wallet.activeAccountId = account.id
-    writeWalletFile(wallet, network)
-    const scopedUnlockedWallet = getUnlockedWalletForNetwork(network)
-    if (scopedUnlockedWallet) {
-      const unlockedAccount =
-        scopedUnlockedWallet.accounts.find((entry) => entry.id === account.id) ||
-        scopedUnlockedWallet.accounts[0] ||
-        null
-      unlockedWallet = {
-        ...scopedUnlockedWallet,
-        address: unlockedAccount?.address || wallet.address,
-        privateKey: unlockedAccount?.privateKey ?? null,
-        seedDerivationPath: unlockedAccount?.derivationPath ?? null,
-        activeAccountId: unlockedAccount?.id || null,
-        accountName: unlockedAccount?.name || null,
-        accountKind: unlockedAccount?.kind || null
+    publishWalletFile(wallet, snapshot, network, (revision) => {
+      if (scopedUnlockedWallet) {
+        const unlockedAccount =
+          scopedUnlockedWallet.accounts.find((entry) => entry.id === account.id) ||
+          scopedUnlockedWallet.accounts[0] ||
+          null
+        unlockedWallet = {
+          ...scopedUnlockedWallet,
+          address: unlockedAccount?.address || wallet.address,
+          privateKey: unlockedAccount?.privateKey ?? null,
+          seedDerivationPath: unlockedAccount?.derivationPath ?? null,
+          activeAccountId: unlockedAccount?.id || null,
+          accountName: unlockedAccount?.name || null,
+          accountKind: unlockedAccount?.kind || null
+        }
+        unlockedWalletRevision = revision
       }
-    }
+    })
     return accountSummary(account, account.id)
   }
 
   const createDerivedWalletAccount = (name?: string, network?: KoinosNetworkId): TelenoWalletAccountSummary | null => {
-    const wallet = loadWalletFile(network)
-    const scopedUnlockedWallet = getUnlockedWalletForNetwork(network)
-    if (!wallet?.accounts?.length || !wallet.encryptedSeedPhrase || !scopedUnlockedWallet?.seedPhrase) return null
+    const snapshot = readWalletFileSnapshot(network)
+    if (snapshot.state === 'unreadable') throw unreadableWalletError()
+    const wallet = snapshot.wallet
+    if (!wallet?.accounts?.length || !wallet.encryptedSeedPhrase) return null
+    const scopedUnlockedWallet = getBoundUnlockedWalletForSnapshot(snapshot, network)
+    if (!scopedUnlockedWallet?.seedPhrase) return null
 
     const nextDerivationIndex =
       wallet.accounts
@@ -1080,11 +1489,8 @@ export function createTelenoStorage(userDataPath: string) {
 
     wallet.accounts.push(account)
     wallet.activeAccountId = account.id
-    writeWalletFile(wallet, network)
-
-    const scopedUnlockedWalletAfterWrite = getUnlockedWalletForNetwork(network)
-    if (scopedUnlockedWalletAfterWrite) {
-      scopedUnlockedWalletAfterWrite.accounts.push({
+    publishWalletFile(wallet, snapshot, network, (revision) => {
+      scopedUnlockedWallet.accounts.push({
         id: account.id,
         name: account.name,
         kind: account.kind,
@@ -1094,13 +1500,14 @@ export function createTelenoStorage(userDataPath: string) {
         createdAt,
         updatedAt: createdAt
       })
-      scopedUnlockedWalletAfterWrite.address = account.address
-      scopedUnlockedWalletAfterWrite.privateKey = derived.privateKeyWif
-      scopedUnlockedWalletAfterWrite.seedDerivationPath = account.derivationPath ?? null
-      scopedUnlockedWalletAfterWrite.activeAccountId = account.id
-      scopedUnlockedWalletAfterWrite.accountName = account.name
-      scopedUnlockedWalletAfterWrite.accountKind = account.kind
-    }
+      scopedUnlockedWallet.address = account.address
+      scopedUnlockedWallet.privateKey = derived.privateKeyWif
+      scopedUnlockedWallet.seedDerivationPath = account.derivationPath ?? null
+      scopedUnlockedWallet.activeAccountId = account.id
+      scopedUnlockedWallet.accountName = account.name
+      scopedUnlockedWallet.accountKind = account.kind
+      unlockedWalletRevision = revision
+    })
 
     return accountSummary(account, wallet.activeAccountId || null)
   }
@@ -1113,21 +1520,26 @@ export function createTelenoStorage(userDataPath: string) {
   ): TelenoWalletAccountSummary | null => {
     const signer = Signer.fromWif(privateKey)
     const address = signer.getAddress()
-    const existing = readWalletFile(network, false)
-    if (!existing) {
-      if (fs.existsSync(producerWalletFilePath(network))) throw new Error('Could not import the wallet account.')
-      saveWallet(privateKey, address, password, { network })
+    const snapshot = readWalletFileSnapshot(network)
+    if (snapshot.state === 'unreadable') throw unreadableWalletError()
+    const existingWallet = snapshot.wallet
+    if (snapshot.state === 'missing') {
+      assertWalletSaveTarget(snapshot)
+      saveWalletAgainstSnapshot(privateKey, address, password, snapshot, { network })
       return listWalletAccounts(network)[0] || null
     }
-
-    const { wallet: existingWallet, parsed } = existing
-    assertVaultAcceptsImportPassword(existingWallet, parsed, password)
+    if (!existingWallet) return null
+    const authenticatedWallet = authenticateVaultForImport(existingWallet, snapshot.parsed, password)
+    const prospectiveUnlockedWallet = prospectiveAuthenticatedImportSession(authenticatedWallet, snapshot, network)
 
     const existingAccounts = existingWallet.accounts || []
     const existingIndex = existingAccounts.findIndex((account) => account.address.toLowerCase() === address.toLowerCase())
     if (existingIndex >= 0) {
       const existingAccount = existingAccounts[existingIndex]
-      if (existingAccount.kind !== 'watch-only') return null
+      if (existingAccount.kind !== 'watch-only') {
+        preserveCurrentOrClearStaleUnlockedWallet(network)
+        return null
+      }
 
       const updatedAt = new Date().toISOString()
       const upgradedAccount: TelenoEncryptedWalletAccount = {
@@ -1142,34 +1554,40 @@ export function createTelenoStorage(userDataPath: string) {
       existingWallet.accounts = [...existingAccounts]
       existingWallet.accounts[existingIndex] = upgradedAccount
       existingWallet.activeAccountId = upgradedAccount.id
-      writeWalletFile(existingWallet, network)
-
-      const scopedUnlockedWallet = getUnlockedWalletForNetwork(network)
-      if (scopedUnlockedWallet) {
-        const unlockedAccount: TelenoUnlockedWalletAccount = {
-          id: upgradedAccount.id,
-          name: upgradedAccount.name,
-          kind: upgradedAccount.kind,
-          address: upgradedAccount.address,
-          derivationPath: null,
-          privateKey,
-          createdAt: upgradedAccount.createdAt,
-          updatedAt
-        }
-        const unlockedIndex = scopedUnlockedWallet.accounts.findIndex(
-          (account) => account.id === upgradedAccount.id || account.address.toLowerCase() === address.toLowerCase()
-        )
-        if (unlockedIndex >= 0) {
-          scopedUnlockedWallet.accounts[unlockedIndex] = unlockedAccount
-        } else {
-          scopedUnlockedWallet.accounts.push(unlockedAccount)
-        }
-        scopedUnlockedWallet.address = upgradedAccount.address
-        scopedUnlockedWallet.privateKey = privateKey
-        scopedUnlockedWallet.seedDerivationPath = null
-        scopedUnlockedWallet.activeAccountId = upgradedAccount.id
-        scopedUnlockedWallet.accountName = upgradedAccount.name
-        scopedUnlockedWallet.accountKind = upgradedAccount.kind
+      try {
+        publishWalletFile(existingWallet, snapshot, network, (revision) => {
+          if (!prospectiveUnlockedWallet) return
+          const unlockedAccount: TelenoUnlockedWalletAccount = {
+            id: upgradedAccount.id,
+            name: upgradedAccount.name,
+            kind: upgradedAccount.kind,
+            address: upgradedAccount.address,
+            derivationPath: null,
+            privateKey,
+            createdAt: upgradedAccount.createdAt,
+            updatedAt
+          }
+          const unlockedIndex = prospectiveUnlockedWallet.accounts.findIndex(
+            (account) => account.id === upgradedAccount.id || account.address.toLowerCase() === address.toLowerCase()
+          )
+          if (unlockedIndex >= 0) {
+            prospectiveUnlockedWallet.accounts[unlockedIndex] = unlockedAccount
+          } else {
+            prospectiveUnlockedWallet.accounts.push(unlockedAccount)
+          }
+          prospectiveUnlockedWallet.address = upgradedAccount.address
+          prospectiveUnlockedWallet.privateKey = privateKey
+          prospectiveUnlockedWallet.seedDerivationPath = null
+          prospectiveUnlockedWallet.activeAccountId = upgradedAccount.id
+          prospectiveUnlockedWallet.accountName = upgradedAccount.name
+          prospectiveUnlockedWallet.accountKind = upgradedAccount.kind
+          unlockedWallet = prospectiveUnlockedWallet
+          unlockedWalletNetwork = requestedWalletNetwork(network)
+          unlockedWalletRevision = revision
+        })
+      } catch (error) {
+        preserveCurrentOrClearStaleUnlockedWallet(network)
+        throw error
       }
 
       return accountSummary(upgradedAccount, existingWallet.activeAccountId || null)
@@ -1189,26 +1607,32 @@ export function createTelenoStorage(userDataPath: string) {
 
     existingWallet.accounts = [...(existingWallet.accounts || []), account]
     existingWallet.activeAccountId = account.id
-    writeWalletFile(existingWallet, network)
-
-    const scopedUnlockedWallet = getUnlockedWalletForNetwork(network)
-    if (scopedUnlockedWallet) {
-      scopedUnlockedWallet.accounts.push({
-        id: account.id,
-        name: account.name,
-        kind: account.kind,
-        address: account.address,
-        derivationPath: null,
-        privateKey,
-        createdAt,
-        updatedAt: createdAt
+    try {
+      publishWalletFile(existingWallet, snapshot, network, (revision) => {
+        if (!prospectiveUnlockedWallet) return
+        prospectiveUnlockedWallet.accounts.push({
+          id: account.id,
+          name: account.name,
+          kind: account.kind,
+          address: account.address,
+          derivationPath: null,
+          privateKey,
+          createdAt,
+          updatedAt: createdAt
+        })
+        prospectiveUnlockedWallet.address = account.address
+        prospectiveUnlockedWallet.privateKey = privateKey
+        prospectiveUnlockedWallet.seedDerivationPath = null
+        prospectiveUnlockedWallet.activeAccountId = account.id
+        prospectiveUnlockedWallet.accountName = account.name
+        prospectiveUnlockedWallet.accountKind = account.kind
+        unlockedWallet = prospectiveUnlockedWallet
+        unlockedWalletNetwork = requestedWalletNetwork(network)
+        unlockedWalletRevision = revision
       })
-      scopedUnlockedWallet.address = account.address
-      scopedUnlockedWallet.privateKey = privateKey
-      scopedUnlockedWallet.seedDerivationPath = null
-      scopedUnlockedWallet.activeAccountId = account.id
-      scopedUnlockedWallet.accountName = account.name
-      scopedUnlockedWallet.accountKind = account.kind
+    } catch (error) {
+      preserveCurrentOrClearStaleUnlockedWallet(network)
+      throw error
     }
 
     return accountSummary(account, existingWallet.activeAccountId || null)
@@ -1222,11 +1646,14 @@ export function createTelenoStorage(userDataPath: string) {
     const trimmedAddress = address.trim()
     if (!trimmedAddress) return null
 
-    const existingWallet = loadWalletFile(network)
+    const snapshot = readWalletFileSnapshot(network)
+    if (snapshot.state === 'unreadable') throw unreadableWalletError()
+    const existingWallet = snapshot.wallet
     if (!existingWallet) return null
     if (existingWallet.accounts?.some((account) => account.address.toLowerCase() === trimmedAddress.toLowerCase())) {
       return null
     }
+    const scopedUnlockedWallet = getBoundUnlockedWalletForSnapshot(snapshot, network)
 
     const createdAt = new Date().toISOString()
     const account: TelenoEncryptedWalletAccount = {
@@ -1242,27 +1669,27 @@ export function createTelenoStorage(userDataPath: string) {
 
     existingWallet.accounts = [...(existingWallet.accounts || []), account]
     existingWallet.activeAccountId = account.id
-    writeWalletFile(existingWallet, network)
-
-    const scopedUnlockedWallet = getUnlockedWalletForNetwork(network)
-    if (scopedUnlockedWallet) {
-      scopedUnlockedWallet.accounts.push({
-        id: account.id,
-        name: account.name,
-        kind: account.kind,
-        address: account.address,
-        derivationPath: null,
-        privateKey: null,
-        createdAt,
-        updatedAt: createdAt
-      })
-      scopedUnlockedWallet.address = account.address
-      scopedUnlockedWallet.privateKey = null
-      scopedUnlockedWallet.seedDerivationPath = null
-      scopedUnlockedWallet.activeAccountId = account.id
-      scopedUnlockedWallet.accountName = account.name
-      scopedUnlockedWallet.accountKind = account.kind
-    }
+    publishWalletFile(existingWallet, snapshot, network, (revision) => {
+      if (scopedUnlockedWallet) {
+        scopedUnlockedWallet.accounts.push({
+          id: account.id,
+          name: account.name,
+          kind: account.kind,
+          address: account.address,
+          derivationPath: null,
+          privateKey: null,
+          createdAt,
+          updatedAt: createdAt
+        })
+        scopedUnlockedWallet.address = account.address
+        scopedUnlockedWallet.privateKey = null
+        scopedUnlockedWallet.seedDerivationPath = null
+        scopedUnlockedWallet.activeAccountId = account.id
+        scopedUnlockedWallet.accountName = account.name
+        scopedUnlockedWallet.accountKind = account.kind
+        unlockedWalletRevision = revision
+      }
+    })
 
     return accountSummary(account, existingWallet.activeAccountId || null)
   }
@@ -1272,55 +1699,62 @@ export function createTelenoStorage(userDataPath: string) {
     name: string,
     network?: KoinosNetworkId
   ): TelenoWalletAccountSummary | null => {
-    const wallet = loadWalletFile(network)
+    const snapshot = readWalletFileSnapshot(network)
+    if (snapshot.state === 'unreadable') throw unreadableWalletError()
+    const wallet = snapshot.wallet
     const account = findWalletAccount(wallet, accountId)
     const trimmedName = name.trim()
     if (!wallet || !account || !trimmedName) return null
+    const scopedUnlockedWallet = getBoundUnlockedWalletForSnapshot(snapshot, network)
     account.name = trimmedName
     account.updatedAt = new Date().toISOString()
-    writeWalletFile(wallet, network)
-
-    const scopedUnlockedWallet = getUnlockedWalletForNetwork(network)
-    if (scopedUnlockedWallet) {
-      const unlockedAccount = scopedUnlockedWallet.accounts.find((entry) => entry.id === account.id)
-      if (unlockedAccount) unlockedAccount.name = trimmedName
-      if (scopedUnlockedWallet.activeAccountId === account.id) scopedUnlockedWallet.accountName = trimmedName
-    }
+    publishWalletFile(wallet, snapshot, network, (revision) => {
+      if (scopedUnlockedWallet) {
+        const unlockedAccount = scopedUnlockedWallet.accounts.find((entry) => entry.id === account.id)
+        if (unlockedAccount) unlockedAccount.name = trimmedName
+        if (scopedUnlockedWallet.activeAccountId === account.id) scopedUnlockedWallet.accountName = trimmedName
+        unlockedWalletRevision = revision
+      }
+    })
 
     return accountSummary(account, wallet.activeAccountId || null)
   }
 
   const removeWalletAccount = (accountId: string, network?: KoinosNetworkId): TelenoWalletAccountSummary[] | null => {
-    const wallet = loadWalletFile(network)
+    const snapshot = readWalletFileSnapshot(network)
+    if (snapshot.state === 'unreadable') throw unreadableWalletError()
+    const wallet = snapshot.wallet
     if (!wallet?.accounts?.length || wallet.accounts.length <= 1) return null
     const nextAccounts = wallet.accounts.filter((account) => account.id !== accountId)
     if (nextAccounts.length === wallet.accounts.length) return null
+    const scopedUnlockedWallet = getBoundUnlockedWalletForSnapshot(snapshot, network)
 
     wallet.accounts = nextAccounts
     if (!nextAccounts.some((account) => account.id === wallet.activeAccountId)) {
       wallet.activeAccountId = nextAccounts[0]?.id || null
     }
-    writeWalletFile(wallet, network)
-
-    const scopedUnlockedWallet = getUnlockedWalletForNetwork(network)
-    if (scopedUnlockedWallet) {
-      scopedUnlockedWallet.accounts = scopedUnlockedWallet.accounts.filter((account) => account.id !== accountId)
-      const activeUnlocked =
-        scopedUnlockedWallet.accounts.find((account) => account.id === wallet.activeAccountId) || scopedUnlockedWallet.accounts[0] || null
-      scopedUnlockedWallet.address = activeUnlocked?.address || wallet.address
-      scopedUnlockedWallet.privateKey = activeUnlocked?.privateKey ?? null
-      scopedUnlockedWallet.seedDerivationPath = activeUnlocked?.derivationPath ?? null
-      scopedUnlockedWallet.activeAccountId = activeUnlocked?.id || null
-      scopedUnlockedWallet.accountName = activeUnlocked?.name || null
-      scopedUnlockedWallet.accountKind = activeUnlocked?.kind || null
-    }
+    publishWalletFile(wallet, snapshot, network, (revision) => {
+      if (scopedUnlockedWallet) {
+        scopedUnlockedWallet.accounts = scopedUnlockedWallet.accounts.filter((account) => account.id !== accountId)
+        const activeUnlocked =
+          scopedUnlockedWallet.accounts.find((account) => account.id === wallet.activeAccountId) || scopedUnlockedWallet.accounts[0] || null
+        scopedUnlockedWallet.address = activeUnlocked?.address || wallet.address
+        scopedUnlockedWallet.privateKey = activeUnlocked?.privateKey ?? null
+        scopedUnlockedWallet.seedDerivationPath = activeUnlocked?.derivationPath ?? null
+        scopedUnlockedWallet.activeAccountId = activeUnlocked?.id || null
+        scopedUnlockedWallet.accountName = activeUnlocked?.name || null
+        scopedUnlockedWallet.accountKind = activeUnlocked?.kind || null
+        unlockedWalletRevision = revision
+      }
+    })
 
     return wallet.accounts.map((account) => accountSummary(account, wallet.activeAccountId || null))
   }
 
   const loadWalletAccountSecrets = (accountId?: string, network?: KoinosNetworkId): WalletAccountSecrets => {
-    const wallet = loadWalletFile(network)
-    const scopedUnlockedWallet = getUnlockedWalletForNetwork(network)
+    const snapshot = readWalletFileSnapshot(network)
+    const wallet = snapshot.wallet
+    const scopedUnlockedWallet = getBoundUnlockedWalletForSnapshot(snapshot, network)
     const unlockedActiveAccountId = scopedUnlockedWallet?.activeAccountId || null
     const unlockedAccount =
       scopedUnlockedWallet?.accounts.find((account) => account.id === `${accountId || ''}`.trim()) ||
@@ -1358,6 +1792,8 @@ export function createTelenoStorage(userDataPath: string) {
     loadRemoteReceipts,
     appendRemoteReceipt,
     loadWalletFile,
+    walletFileState,
+    inspectWalletFile,
     loadProducerProfile,
     saveProducerProfile,
     clearProducerProfile,

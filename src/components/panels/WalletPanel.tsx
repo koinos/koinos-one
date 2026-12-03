@@ -11,6 +11,62 @@ import { WalletSendModal } from './wallet/WalletSendModal'
 
 type WalletPanelProps = any
 type WalletSubtab = 'tokens' | 'security'
+type WalletImportIntent = 'create' | 'add' | 'replace'
+
+type WalletImportHandler = (
+  privateKey: string,
+  password: string,
+  confirmPassword: string,
+  name?: string
+) => Promise<boolean>
+
+type WalletRootImportHandler = (
+  privateKey: string,
+  password: string,
+  confirmPassword: string,
+  replaceExisting: boolean,
+  expectedWalletRevision?: string
+) => Promise<boolean>
+
+export function resolveWalletImportIntentAtOpen(input: {
+  setupMode: boolean
+  hasWallet: boolean
+  walletUnlocked: boolean
+}): WalletImportIntent {
+  if (!input.hasWallet) return 'create'
+  return input.setupMode || !input.walletUnlocked ? 'replace' : 'add'
+}
+
+export async function dispatchWalletWifImport(input: {
+  intent: WalletImportIntent
+  walletUnlocked: boolean
+  importWalletAccount: WalletImportHandler
+  importRootWallet?: WalletRootImportHandler
+  privateKey: string
+  password: string
+  confirmPassword: string
+  name: string
+  expectedWalletRevision?: string
+}): Promise<boolean> {
+  if (input.intent === 'create') {
+    if (!input.importRootWallet) return false
+    return input.importRootWallet(input.privateKey, input.password, input.confirmPassword, false)
+  }
+
+  if (input.intent === 'add') {
+    if (!input.walletUnlocked) return false
+    return input.importWalletAccount(input.privateKey, input.password, input.confirmPassword, input.name)
+  }
+
+  if (!input.importRootWallet || !input.expectedWalletRevision) return false
+  return input.importRootWallet(
+    input.privateKey,
+    input.password,
+    input.confirmPassword,
+    true,
+    input.expectedWalletRevision
+  )
+}
 
 type WalletCreateDraft = {
   ok?: boolean
@@ -51,7 +107,7 @@ export function WalletPanel(props: WalletPanelProps) {
     walletImportSeedPassword,
     setWalletImportSeedPassword,
     importWalletAccount,
-    replaceWalletAccount,
+    importRootWallet,
     importWalletFromSeed,
     createWalletAccount,
     generateWalletDraft,
@@ -102,6 +158,8 @@ export function WalletPanel(props: WalletPanelProps) {
 
   const [walletSubtab, setWalletSubtab] = useState<WalletSubtab>('tokens')
   const [importModalOpen, setImportModalOpen] = useState(false)
+  const [importIntent, setImportIntent] = useState<WalletImportIntent>('create')
+  const [importSessionInterrupted, setImportSessionInterrupted] = useState(false)
   const [createModalOpen, setCreateModalOpen] = useState(false)
   const [importSeedModalOpen, setImportSeedModalOpen] = useState(false)
   const [deleteModalOpen, setDeleteModalOpen] = useState(false)
@@ -115,6 +173,8 @@ export function WalletPanel(props: WalletPanelProps) {
   const [showSeedLoading, setShowSeedLoading] = useState(false)
   const [showSeedError, setShowSeedError] = useState<string | null>(null)
   const [showSeedResult, setShowSeedResult] = useState<WalletSecretsResult | null>(null)
+  const [showSeedPassword, setShowSeedPassword] = useState('')
+  const [sendPassword, setSendPassword] = useState('')
   const [createWalletDraft, setCreateWalletDraft] = useState<WalletCreateDraft | null>(null)
   const [createSeedPhrase, setCreateSeedPhrase] = useState('')
   const [createSeedAccount, setCreateSeedAccount] = useState('')
@@ -131,22 +191,63 @@ export function WalletPanel(props: WalletPanelProps) {
   const [derivedAccountName, setDerivedAccountName] = useState('')
   const [renameAccountName, setRenameAccountName] = useState('')
   const [selectedAccountForEdit, setSelectedAccountForEdit] = useState<TelenoWalletAccountSummary | null>(null)
+  const [importReplacementRevision, setImportReplacementRevision] = useState<string | null>(null)
+  const [seedReplacementRevision, setSeedReplacementRevision] = useState<string | null>(null)
+  const [createReplacementRevision, setCreateReplacementRevision] = useState<string | null>(null)
 
   const createDraftRequestIdRef = useRef(0)
   const showSeedRequestIdRef = useRef(0)
   const hasWallet = Boolean(walletOverview?.walletExists)
+  const unreadableWallet = walletOverview?.walletState === 'unreadable'
   const walletUnlocked = Boolean(walletOverview?.unlocked)
   const walletLocked = hasWallet && !walletUnlocked
-  const importWifReplacesVault = setupMode || !hasWallet || walletLocked
+  const importWifReplacesVault = importIntent === 'replace'
+  const importWifUsesRootImport = importIntent !== 'add'
+  const importAddSuspended = importIntent === 'add' && (!walletUnlocked || importSessionInterrupted)
+  const replacesExistingVault = hasWallet && (walletLocked || setupMode)
   const isBusy = walletLoading || walletActionLoading !== null
   const accounts = walletOverview?.accounts || []
   const showCreateModalError = createModalOpen && createAttempted && Boolean(walletError)
   const canCreateDerivedAccount = Boolean(walletOverview?.hasSeedPhrase && walletUnlocked)
 
   useEffect(() => {
+    showSeedRequestIdRef.current += 1
     setShowSeedResult(null)
     setShowSeedError(null)
-  }, [activeWalletAccountId])
+    setShowSeedLoading(false)
+    setShowSeedPassword('')
+  }, [activeWalletAccountId, walletUnlocked])
+
+  useEffect(() => {
+    if (!walletUnlocked) {
+      setSendPassword('')
+      setSendModalOpen(false)
+    }
+  }, [walletUnlocked])
+
+  useEffect(() => {
+    if (!importModalOpen || importIntent !== 'add' || walletUnlocked) return
+    setImportSessionInterrupted(true)
+    setWalletImportPrivateKey('')
+    setWalletImportPassword('')
+    setWalletImportAccountName('')
+    setImportPasswordConfirm('')
+  }, [
+    importIntent,
+    importModalOpen,
+    setWalletImportPassword,
+    setWalletImportPrivateKey,
+    walletUnlocked
+  ])
+
+  useEffect(() => {
+    if (!showSeedResult) return
+    const timer = window.setTimeout(() => {
+      showSeedRequestIdRef.current += 1
+      setShowSeedResult(null)
+    }, 5 * 60 * 1000)
+    return () => window.clearTimeout(timer)
+  }, [showSeedResult])
 
   useEffect(() => {
     if (walletUnlocked) setUnlockRecoveryVisible(false)
@@ -163,14 +264,27 @@ export function WalletPanel(props: WalletPanelProps) {
     setCreatePassword('')
     setCreatePasswordConfirm('')
     setCreateAttempted(false)
+    setCreateReplacementRevision(null)
+  }
+
+  const openImportModal = () => {
+    const intent = resolveWalletImportIntentAtOpen({ setupMode, hasWallet, walletUnlocked })
+    setImportIntent(intent)
+    setImportSessionInterrupted(false)
+    setImportReplacementRevision(
+      intent === 'replace' && hasWallet ? walletOverview?.walletRevision || null : null
+    )
+    setImportModalOpen(true)
   }
 
   const closeImportModal = () => {
     setImportModalOpen(false)
+    setImportSessionInterrupted(false)
     setWalletImportPrivateKey('')
     setWalletImportPassword('')
     setWalletImportAccountName('')
     setImportPasswordConfirm('')
+    setImportReplacementRevision(null)
   }
 
   const closeImportSeedModal = () => {
@@ -178,6 +292,12 @@ export function WalletPanel(props: WalletPanelProps) {
     setWalletImportSeedPhrase('')
     setWalletImportSeedPassword('')
     setImportSeedPasswordConfirm('')
+    setSeedReplacementRevision(null)
+  }
+
+  const openImportSeedModal = () => {
+    setSeedReplacementRevision(replacesExistingVault ? walletOverview?.walletRevision || null : null)
+    setImportSeedModalOpen(true)
   }
 
   const closeCreateAccountModal = () => {
@@ -203,6 +323,7 @@ export function WalletPanel(props: WalletPanelProps) {
   }
 
   const openCreateModal = () => {
+    setCreateReplacementRevision(replacesExistingVault ? walletOverview?.walletRevision || null : null)
     setCreateModalOpen(true)
     setCreateWalletDraft(null)
     setCreateSeedPhrase('')
@@ -253,13 +374,17 @@ export function WalletPanel(props: WalletPanelProps) {
     }
 
     const requestId = showSeedRequestIdRef.current + 1
+    const requestedAt = Date.now()
     showSeedRequestIdRef.current = requestId
     setShowSeedLoading(true)
     setShowSeedError(null)
+    setShowSeedResult(null)
 
-    void showWalletSeed()
+    const password = showSeedPassword
+    setShowSeedPassword('')
+    void showWalletSeed(password)
       .then((result: WalletSecretsResult & { ok?: boolean; output?: string }) => {
-        if (showSeedRequestIdRef.current !== requestId) return
+        if (showSeedRequestIdRef.current !== requestId || Date.now() - requestedAt >= 5 * 60 * 1000) return
         if (!result?.ok) {
           setShowSeedError(result?.output || t('wallet.unableShowSeed'))
           return
@@ -339,8 +464,8 @@ export function WalletPanel(props: WalletPanelProps) {
           t={t}
           hasWalletControls={hasWalletControls}
           isBusy={isBusy}
-          onImportWif={() => setImportModalOpen(true)}
-          onImportSeed={() => setImportSeedModalOpen(true)}
+          onImportWif={openImportModal}
+          onImportSeed={openImportSeedModal}
           onCreateWallet={openCreateModal}
         />
       ) : !walletUnlocked ? (
@@ -356,9 +481,9 @@ export function WalletPanel(props: WalletPanelProps) {
           }}
           hasWalletControls={hasWalletControls}
           walletActionLoading={walletActionLoading}
-          showRecovery={unlockRecoveryVisible}
-          onImportWif={() => setImportModalOpen(true)}
-          onImportSeed={() => setImportSeedModalOpen(true)}
+          showRecovery={unreadableWallet || unlockRecoveryVisible}
+          onImportWif={openImportModal}
+          onImportSeed={openImportSeedModal}
           onCreateWallet={openCreateModal}
           onDeleteWallet={() => setDeleteModalOpen(true)}
         />
@@ -385,10 +510,10 @@ export function WalletPanel(props: WalletPanelProps) {
               <button type="button" className="ghost-button" onClick={openCreateModal} disabled={!hasWalletControls || isBusy}>
                 {t('firstRun.wallet.createReplacement')}
               </button>
-              <button type="button" className="ghost-button" onClick={() => setImportModalOpen(true)} disabled={!hasWalletControls || isBusy}>
+              <button type="button" className="ghost-button" onClick={openImportModal} disabled={!hasWalletControls || isBusy}>
                 {t('firstRun.wallet.importExistingWif')}
               </button>
-              <button type="button" className="ghost-button" onClick={() => setImportSeedModalOpen(true)} disabled={!hasWalletControls || isBusy}>
+              <button type="button" className="ghost-button" onClick={openImportSeedModal} disabled={!hasWalletControls || isBusy}>
                 {t('firstRun.wallet.importExistingSeed')}
               </button>
             </div>
@@ -409,7 +534,7 @@ export function WalletPanel(props: WalletPanelProps) {
               void setWalletActiveAccount(accountId)
             }}
             onOpenCreateAccount={() => setCreateAccountModalOpen(true)}
-            onOpenImportWif={() => setImportModalOpen(true)}
+            onOpenImportWif={openImportModal}
             onOpenRenameAccount={() => {
               const active = accounts.find((a) => a.id === activeWalletAccountId)
               if (active) openRenameModalForAccount(active)
@@ -437,7 +562,7 @@ export function WalletPanel(props: WalletPanelProps) {
               isBusy={walletActionLoading !== null}
               onOpenSend={() => openSendModal('send')}
               onOpenBurn={() => openSendModal('burn')}
-              onOpenImportWif={() => setImportModalOpen(true)}
+              onOpenImportWif={openImportModal}
             />
           )}
 
@@ -450,6 +575,8 @@ export function WalletPanel(props: WalletPanelProps) {
               loading={showSeedLoading}
               error={showSeedError}
               revealed={showSeedResult}
+              password={showSeedPassword}
+              onPasswordChange={setShowSeedPassword}
               onReveal={revealWalletSecrets}
               onCloseWallet={() => {
                 void closeWalletAccount()
@@ -472,10 +599,10 @@ export function WalletPanel(props: WalletPanelProps) {
             <div className="log-modal-header">
               <div>
                 <h3 id="wallet-import-key-title" className="log-modal-title">
-                  {importWifReplacesVault ? t('wallet.importKeyTitle') : t('wallet.importAccountAction')}
+                  {importWifUsesRootImport ? t('wallet.importKeyTitle') : t('wallet.importAccountAction')}
                 </h3>
                 <p className="log-modal-meta">
-                  {importWifReplacesVault ? t('wallet.importKeyDescription') : t('wallet.importAccountDescription')}
+                  {importWifUsesRootImport ? t('wallet.importKeyDescription') : t('wallet.importAccountDescription')}
                 </p>
               </div>
               <button type="button" className="ghost-button" onClick={closeImportModal}>
@@ -489,12 +616,17 @@ export function WalletPanel(props: WalletPanelProps) {
                   {walletError}
                 </div>
               )}
-              {(walletLocked || (setupMode && walletUnlocked)) && (
+              {importWifReplacesVault && (walletLocked || (setupMode && walletUnlocked)) && (
                 <div className="node-warning" role="note">
                   {walletLocked ? t('wallet.lockedReplaceWarning') : t('firstRun.wallet.replaceWarning')}
                 </div>
               )}
-              {!importWifReplacesVault && (
+              {importAddSuspended && (
+                <div className="node-warning" role="alert">
+                  {t('wallet.addAccountRequiresUnlock', { action: t('wallet.importAccountAction') })}
+                </div>
+              )}
+              {importIntent === 'add' && (
                 <label>
                   {t('wallet.accountName')}
                   <input
@@ -502,6 +634,7 @@ export function WalletPanel(props: WalletPanelProps) {
                     value={walletImportAccountName}
                     onChange={(event) => setWalletImportAccountName(event.target.value)}
                     autoComplete="off"
+                    disabled={importAddSuspended}
                   />
                 </label>
               )}
@@ -513,6 +646,7 @@ export function WalletPanel(props: WalletPanelProps) {
                   onChange={(event) => setWalletImportPrivateKey(event.target.value)}
                   spellCheck={false}
                   autoComplete="off"
+                  disabled={importAddSuspended}
                 />
               </label>
               <label>
@@ -522,6 +656,7 @@ export function WalletPanel(props: WalletPanelProps) {
                   value={walletImportPassword}
                   onChange={(event) => setWalletImportPassword(event.target.value)}
                   autoComplete="new-password"
+                  disabled={importAddSuspended}
                 />
               </label>
               <label>
@@ -531,6 +666,7 @@ export function WalletPanel(props: WalletPanelProps) {
                   value={importPasswordConfirm}
                   onChange={(event) => setImportPasswordConfirm(event.target.value)}
                   autoComplete="new-password"
+                  disabled={importAddSuspended}
                 />
               </label>
               <div className="wallet-modal-actions">
@@ -541,21 +677,31 @@ export function WalletPanel(props: WalletPanelProps) {
                   type="button"
                   className="primary-button"
                   onClick={() => {
-                    const importHandler = importWifReplacesVault && replaceWalletAccount ? replaceWalletAccount : importWalletAccount
-                    void importHandler(
-                      walletImportPrivateKey,
-                      walletImportPassword,
-                      importPasswordConfirm,
-                      walletImportAccountName
-                    ).then((ok: boolean) => {
+                    void dispatchWalletWifImport({
+                      intent: importIntent,
+                      walletUnlocked: walletUnlocked && !importSessionInterrupted,
+                      importWalletAccount,
+                      importRootWallet,
+                      privateKey: walletImportPrivateKey,
+                      password: walletImportPassword,
+                      confirmPassword: importPasswordConfirm,
+                      name: walletImportAccountName,
+                      expectedWalletRevision: importReplacementRevision || undefined
+                    }).then((ok: boolean) => {
                       if (ok) closeImportModal()
                     })
                   }}
-                  disabled={!hasWalletControls || walletActionLoading !== null}
+                  disabled={
+                    !hasWalletControls ||
+                    walletActionLoading !== null ||
+                    importAddSuspended ||
+                    (importWifUsesRootImport && !importRootWallet) ||
+                    (importWifReplacesVault && !importReplacementRevision)
+                  }
                 >
                   {walletActionLoading === 'wallet-import' || walletActionLoading === 'wallet-import-account'
                     ? t('common.loading')
-                    : importWifReplacesVault
+                    : importWifUsesRootImport
                       ? t('wallet.importKeyAction')
                       : t('wallet.importAccountAction')}
                 </button>
@@ -631,7 +777,13 @@ export function WalletPanel(props: WalletPanelProps) {
                   type="button"
                   className="primary-button"
                   onClick={() => {
-                    void importWalletFromSeed(walletImportSeedPhrase, walletImportSeedPassword, importSeedPasswordConfirm).then((ok: boolean) => {
+                    void importWalletFromSeed(
+                      walletImportSeedPhrase,
+                      walletImportSeedPassword,
+                      importSeedPasswordConfirm,
+                      replacesExistingVault,
+                      seedReplacementRevision || undefined
+                    ).then((ok: boolean) => {
                       if (ok) closeImportSeedModal()
                     })
                   }}
@@ -724,7 +876,13 @@ export function WalletPanel(props: WalletPanelProps) {
                   className="primary-button"
                   onClick={() => {
                     setCreateAttempted(true)
-                    void createWalletAccount(createPassword, createPasswordConfirm, createWalletDraft).then((ok: boolean) => {
+                    void createWalletAccount(
+                      createPassword,
+                      createPasswordConfirm,
+                      createWalletDraft,
+                      replacesExistingVault,
+                      createReplacementRevision || undefined
+                    ).then((ok: boolean) => {
                       if (ok) closeCreateModal()
                     })
                   }}
@@ -953,11 +1111,13 @@ export function WalletPanel(props: WalletPanelProps) {
         t={t}
         open={sendModalOpen}
         mode={sendModalMode}
-        onClose={() => setSendModalOpen(false)}
+        onClose={() => { setSendModalOpen(false); setSendPassword('') }}
         onSetMode={setSendModalMode}
         hasWalletControls={hasWalletControls}
         walletActionLoading={walletActionLoading}
         walletError={walletError}
+        password={sendPassword}
+        onPasswordChange={setSendPassword}
         activeWalletCanSign={activeWalletCanSign}
         activeWalletAddress={activeWalletAddress}
         nativeTokenSymbol={nativeTokenSymbol}
@@ -972,7 +1132,9 @@ export function WalletPanel(props: WalletPanelProps) {
         walletTransferUseFreeMana={walletTransferUseFreeMana}
         setWalletTransferUseFreeMana={setWalletTransferUseFreeMana}
         transferWalletToken={() => {
-          void transferWalletToken()
+          const password = sendPassword
+          setSendPassword('')
+          void transferWalletToken(password)
         }}
         walletBurnTargetAddressDraft={walletBurnTargetAddressDraft}
         setWalletBurnTargetAddressDraft={setWalletBurnTargetAddressDraft}
@@ -985,7 +1147,9 @@ export function WalletPanel(props: WalletPanelProps) {
         walletBurnUseFreeMana={walletBurnUseFreeMana}
         setWalletBurnUseFreeMana={setWalletBurnUseFreeMana}
         burnKoinToVhp={() => {
-          void burnKoinToVhp()
+          const password = sendPassword
+          setSendPassword('')
+          void burnKoinToVhp(password)
         }}
       />
 

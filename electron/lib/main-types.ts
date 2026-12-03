@@ -834,9 +834,18 @@ export type TelenoEncryptedSecret = {
   salt: string
   iv: string
   authTag: string
+  kdf?: {
+    name: 'scrypt'
+    version: 1
+    N: number
+    r: number
+    p: number
+    keyLength: number
+  }
 }
 
 export type TelenoWalletAccountKind = 'derived' | 'imported-wif' | 'watch-only'
+export type TelenoWalletFileState = 'missing' | 'ready' | 'unreadable'
 
 export type TelenoEncryptedWalletAccount = {
   id: string
@@ -871,6 +880,12 @@ export type TelenoEncryptedWallet = {
   accounts?: TelenoEncryptedWalletAccount[]
   createdAt?: string
   updatedAt?: string
+}
+
+export type TelenoWalletFileInspection = {
+  state: TelenoWalletFileState
+  wallet: TelenoEncryptedWallet | null
+  revision: string | null
 }
 
 export type TelenoUnlockedWalletAccount = {
@@ -919,6 +934,8 @@ export type WalletOverviewResult = {
   rpcUrl: string
   walletFilePath: string
   walletExists: boolean
+  walletState: TelenoWalletFileState
+  walletRevision: string | null
   walletAddress: string | null
   walletCreatedAt: string | null
   activeAccountId: string | null
@@ -944,6 +961,8 @@ export type WalletImportInput = WalletRpcInput & {
   password?: string
   seedPhrase?: string
   derivationPath?: string
+  replaceExisting?: boolean
+  expectedWalletRevision?: string
 }
 
 export type WalletImportResult = {
@@ -1070,6 +1089,7 @@ export type WalletDeleteInput = WalletRpcInput
 
 export type WalletShowSeedInput = WalletRpcInput & {
   accountId?: string
+  password?: string
 }
 
 export type WalletSetActiveAccountResult = {

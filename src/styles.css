@@ -3710,6 +3710,13 @@ body {
   min-width: 0;
 }
 
+.producer-wallet-mismatch .producer-reauth-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 .producer-wallet-mismatch strong {
   display: block;
   margin-bottom: 4px;

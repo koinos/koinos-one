@@ -4,7 +4,7 @@ import path from 'node:path'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { createTelenoStorage } from './teleno-storage'
+import { WALLET_IDLE_LOCK_MS, createTelenoStorage } from './teleno-storage'
 import { createWalletService, deriveWalletAccountsFromSeed, walletDerivationPath } from './wallet-service'
 
 const tempDirs: string[] = []
@@ -31,6 +31,8 @@ function createWalletTestService(options?: {
     storage,
     service: createWalletService({
       loadTelenoWalletFile: (network, migrate) => storage.loadWalletFile(network, migrate),
+      telenoWalletFileState: (network) => storage.walletFileState(network),
+      inspectTelenoWalletFile: (network) => storage.inspectWalletFile(network),
       telenoProducerWalletFilePath: (network) => storage.producerWalletFilePath(network),
       currentUnlockedProducerWallet: (network) => storage.getUnlockedWallet(network),
       saveTelenoWallet: (privateKey, address, password, options) => storage.saveWallet(privateKey, address, password, options),
@@ -195,16 +197,135 @@ describe('wallet-service helpers', () => {
     expect(renameResult.ok).toBe(true)
     expect(renameResult.account?.name).toBe('Node Watcher')
 
-    const showSecrets = await service.walletShowSeed()
+    const refusedSecrets = await service.walletShowSeed()
+    expect(refusedSecrets.ok).toBe(false)
+    expect(refusedSecrets.output).toContain('Enter the wallet password again')
+    expect(refusedSecrets.firstAccountPrivateKeyWif).toBeNull()
+    expect(refusedSecrets.seedPhrase).toBeNull()
+
+    const wrongPasswordSecrets = await service.walletShowSeed({ password: 'wrong-password' })
+    expect(wrongPasswordSecrets.ok).toBe(false)
+    expect(wrongPasswordSecrets.firstAccountPrivateKeyWif).toBeNull()
+    expect(wrongPasswordSecrets.seedPhrase).toBeNull()
+
+    const showSecrets = await service.walletShowSeed({ password: 'secret-password' })
     expect(showSecrets.ok).toBe(true)
     expect(showSecrets.accountId).toBe(created.account?.id || null)
     expect(showSecrets.accountName).toBe('Account 2')
     expect(showSecrets.firstAccountAddress).toBe(secondAccount.address)
+    expect(showSecrets.firstAccountPrivateKeyWif).toBe(secondAccount.privateKeyWif)
     expect(showSecrets.seedPhrase).toBe(seedPhrase)
 
     const removeResult = await service.walletRemoveAccount({ accountId: importedWatch.account?.id || '' })
     expect(removeResult.ok).toBe(true)
     expect(removeResult.accounts).toHaveLength(2)
+  })
+
+  it('preserves the vault when Add Account reaches an expired main-process session', async () => {
+    vi.useFakeTimers()
+    try {
+      const { service, storage } = createWalletTestService()
+      const [firstAccount, secondAccount] = deriveWalletAccountsFromSeed(
+        'test test test test test test test test test test test junk',
+        2
+      )
+      const password = 'secret-password'
+      const initial = await service.walletImport({
+        privateKey: firstAccount.privateKeyWif,
+        password
+      })
+      expect(initial.ok).toBe(true)
+
+      const staleUnlockedOverview = await service.walletOverview()
+      expect(staleUnlockedOverview.unlocked).toBe(true)
+      const walletPath = storage.producerWalletFilePath('mainnet')
+      const vaultBeforeExpiry = fs.readFileSync(walletPath)
+      const selectedAccountBeforeExpiry = staleUnlockedOverview.activeAccountId
+
+      vi.advanceTimersByTime(WALLET_IDLE_LOCK_MS)
+
+      const refused = await service.walletImportAccount({
+        privateKey: secondAccount.privateKeyWif,
+        password,
+        name: 'Second account'
+      })
+      expect(refused.ok).toBe(false)
+      expect(refused.output).toContain('Unlock the wallet before importing another account')
+      expect(refused).toMatchObject({
+        walletAddress: null,
+        activeAccountId: null,
+        account: null,
+        accounts: []
+      })
+      const vaultAfterRefusal = fs.readFileSync(walletPath)
+      expect(vaultAfterRefusal).toEqual(vaultBeforeExpiry)
+      expect(JSON.parse(vaultAfterRefusal.toString('utf8')).activeAccountId).toBe(selectedAccountBeforeExpiry)
+      expect(storage.getUnlockedWallet('mainnet')).toBeNull()
+
+      const unlocked = await service.walletUnlock({ password })
+      expect(unlocked.ok).toBe(true)
+
+      const imported = await service.walletImportAccount({
+        privateKey: secondAccount.privateKeyWif,
+        password,
+        name: 'Second account'
+      })
+      expect(imported.ok).toBe(true)
+      expect(imported.account?.address).toBe(secondAccount.address)
+      expect(imported.activeAccountId).toBe(imported.account?.id)
+      expect(imported.accounts).toHaveLength(2)
+      expect(fs.readFileSync(walletPath)).not.toEqual(vaultBeforeExpiry)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps a locked flat legacy vault byte-identical when Add Account is refused', async () => {
+    const { service, storage } = createWalletTestService()
+    const [account] = deriveWalletAccountsFromSeed(
+      'test test test test test test test test test test test junk',
+      1
+    )
+    const walletPath = storage.producerWalletFilePath('mainnet')
+    const legacyVault = Buffer.from(
+      JSON.stringify(
+        {
+          address: '1LegacyAddress',
+          encryptedKey: {
+            encrypted: 'deadbeef',
+            salt: '00',
+            iv: '11',
+            authTag: '22'
+          },
+          encryptedSeedPhrase: null,
+          seedDerivationPath: null,
+          createdAt: '2026-03-10T00:00:00.000Z'
+        },
+        null,
+        2
+      )
+    )
+    fs.mkdirSync(path.dirname(walletPath), { recursive: true })
+    fs.writeFileSync(walletPath, legacyVault)
+
+    const refused = await service.walletImportAccount({
+      privateKey: account.privateKeyWif,
+      password: 'secret-password',
+      name: 'Should not import',
+      network: 'mainnet'
+    })
+
+    expect(refused.ok).toBe(false)
+    expect(refused.output).toContain('Unlock the wallet before importing another account')
+    expect(refused).toMatchObject({
+      walletAddress: null,
+      activeAccountId: null,
+      account: null,
+      accounts: []
+    })
+    const vaultAfterRefusal = fs.readFileSync(walletPath)
+    expect(vaultAfterRefusal).toEqual(legacyVault)
+    expect(JSON.parse(vaultAfterRefusal.toString('utf8')).accounts).toBeUndefined()
   })
 
   it('returns a recovery-oriented message when wallet decryption fails', async () => {
@@ -223,6 +344,79 @@ describe('wallet-service helpers', () => {
     expect(unlockResult.output).toContain('The password did not unlock the stored wallet')
     expect(unlockResult.output).not.toContain('Unsupported state')
     expect(unlockResult.output).not.toContain('authenticate data')
+  })
+
+  it('reports an unreadable vault as existing and blocks replacement until explicit deletion', async () => {
+    const { service, storage } = createWalletTestService()
+    const [account] = deriveWalletAccountsFromSeed('test test test test test test test test test test test junk', 1)
+    const file = storage.producerWalletFilePath('mainnet')
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, '{"version":2,"accounts":[')
+    const before = fs.readFileSync(file)
+
+    const overview = await service.walletOverview({ network: 'mainnet' })
+    expect(overview).toMatchObject({
+      ok: false,
+      walletExists: true,
+      walletState: 'unreadable',
+      accountCount: 0,
+      accounts: [],
+      unlocked: false
+    })
+    expect(overview.output).toContain('bytes were preserved')
+
+    const imported = await service.walletImport({
+      network: 'mainnet',
+      privateKey: account.privateKeyWif,
+      password: 'replacement-password'
+    })
+    expect(imported.ok).toBe(false)
+    expect(imported.output).toContain('Delete it explicitly')
+    expect(fs.readFileSync(file).equals(before)).toBe(true)
+
+    const unlocked = await service.walletUnlock({ network: 'mainnet', password: 'replacement-password' })
+    expect(unlocked.ok).toBe(false)
+    expect(unlocked.output).toContain('bytes were preserved')
+  })
+
+  it('requires an explicit exact revision before root import replaces a vault', async () => {
+    const { service, storage } = createWalletTestService()
+    const [first, second, third] = deriveWalletAccountsFromSeed('test test test test test test test test test test test junk', 3)
+    expect((await service.walletImport({ privateKey: first.privateKeyWif, password: 'first-password' })).ok).toBe(true)
+    const approved = await service.walletOverview()
+    const walletPath = storage.producerWalletFilePath('mainnet')
+    const firstBytes = fs.readFileSync(walletPath)
+    const firstSession = structuredClone(storage.getUnlockedWallet('mainnet'))
+
+    const unconfirmed = await service.walletImport({ privateKey: second.privateKeyWif, password: 'second-password' })
+    expect(unconfirmed.ok).toBe(false)
+    expect(unconfirmed.output).toContain('explicitly confirm replacement')
+    expect(unconfirmed.output).toContain('Close and reopen the replacement dialog')
+    expect(fs.readFileSync(walletPath).equals(firstBytes)).toBe(true)
+    expect(storage.getUnlockedWallet('mainnet')).toEqual(firstSession)
+
+    const confirmed = await service.walletImport({
+      privateKey: second.privateKeyWif,
+      password: 'second-password',
+      replaceExisting: true,
+      expectedWalletRevision: approved.walletRevision || undefined
+    })
+    expect(confirmed.ok).toBe(true)
+    expect(confirmed.address).toBe(second.address)
+    const replacementBytes = fs.readFileSync(walletPath)
+    const replacementSession = structuredClone(storage.getUnlockedWallet('mainnet'))
+
+    const staleConfirmation = await service.walletImport({
+      privateKey: third.privateKeyWif,
+      password: 'third-password',
+      replaceExisting: true,
+      expectedWalletRevision: approved.walletRevision || undefined
+    })
+    expect(staleConfirmation.ok).toBe(false)
+    expect(staleConfirmation.output).toContain('no longer current')
+    expect(staleConfirmation.output).toContain('Close and reopen the replacement dialog')
+    expect(fs.readFileSync(walletPath).equals(replacementBytes)).toBe(true)
+    expect(storage.getUnlockedWallet('mainnet')).toEqual(replacementSession)
   })
 
   it('syncs non-mainnet private-key wallet account changes to the runtime producer config', async () => {
@@ -325,6 +519,15 @@ describe('wallet-service helpers', () => {
         loadTelenoWalletFile: () => ({
           address: protectedAddress,
           activeAccountId: 'acc_1'
+        }),
+        telenoWalletFileState: () => 'ready',
+        inspectTelenoWalletFile: () => ({
+          state: 'ready',
+          wallet: {
+            address: protectedAddress,
+            activeAccountId: 'acc_1'
+          },
+          revision: '0'.repeat(64)
         }),
         telenoProducerWalletFilePath: () => '/tmp/wallet.json',
         currentUnlockedProducerWallet: () => null,

@@ -738,6 +738,7 @@ declare global {
   }
 
   type TelenoWalletAccountKind = 'derived' | 'imported-wif' | 'watch-only'
+  type TelenoWalletFileState = 'missing' | 'ready' | 'unreadable'
 
   type TelenoWalletAccountSummary = {
     id: string
@@ -757,6 +758,8 @@ declare global {
     rpcUrl: string
     walletFilePath: string
     walletExists: boolean
+    walletState: TelenoWalletFileState
+    walletRevision: string | null
     walletAddress: string | null
     walletCreatedAt: string | null
     activeAccountId: string | null
@@ -782,6 +785,8 @@ declare global {
     password?: string
     seedPhrase?: string
     derivationPath?: string
+    replaceExisting?: boolean
+    expectedWalletRevision?: string
   }
 
   type TelenoWalletImportResult = {
@@ -1300,7 +1305,7 @@ declare global {
       deleteWallet: (params?: TelenoWalletRpcParams) => Promise<TelenoWalletDeleteResult>
       addressFromWif: (params?: TelenoWalletAddressParams) => Promise<TelenoWalletAddressResult>
       deriveFromSeed: (params?: TelenoWalletDeriveFromSeedParams) => Promise<TelenoWalletDeriveFromSeedResult>
-      showSeed: (params?: TelenoWalletRpcParams) => Promise<TelenoWalletShowSeedResult>
+      showSeed: (params?: TelenoWalletRpcParams & { accountId?: string; password?: string }) => Promise<TelenoWalletShowSeedResult>
       chainInfo: (params?: TelenoWalletRpcParams) => Promise<TelenoWalletChainInfoResult>
       block: (params?: TelenoWalletBlockParams) => Promise<TelenoWalletBlockResult>
       balance: (params?: TelenoWalletAddressQueryParams) => Promise<TelenoWalletBalanceResult>

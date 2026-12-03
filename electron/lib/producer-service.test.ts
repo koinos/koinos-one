@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { Provider } from 'koilib'
+import { Provider, Signer } from 'koilib'
 
 import {
   aggregateDashboardPerformanceTotals,
@@ -451,6 +451,103 @@ function createPerformanceService(overrides: Record<string, unknown> = {}) {
     service: createProducerService(deps as any)
   }
 }
+
+describe('producer registration authentication', () => {
+  it.each([
+    { name: 'missing address', address: '', validAddress: true, publicKey: 'synthetic-public-key' },
+    { name: 'invalid address', address: 'invalid-synthetic-address', validAddress: false, publicKey: 'synthetic-public-key' },
+    { name: 'missing local key', address: 'synthetic-producer', validAddress: true, publicKey: null }
+  ])('keeps the $name failure local before authentication', async ({ address, validAddress, publicKey }) => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue({ ok: false } as Response)
+    try {
+      const { deps, service } = createPerformanceService({
+        normalizeNodeSettings: vi.fn(() => ({ network: 'mainnet', repoPath: '/tmp/koinos', composeFile: 'docker-compose.yml', envFile: '.env', baseDir: '/tmp/.koinos', profiles: [], blockchainBackupUrl: '', backup: normalizeBackupSettings(), runtimeMode: 'native' })),
+        producerAddressFromRuntimeConfig: vi.fn(() => ({ producerAddress: null, configFilePath: null, configHasProducer: false })),
+        resolveLocalProducerPublicKey: vi.fn(() => ({ publicKey, publicKeyPath: null, privateKeyPath: null })),
+        safeIsChecksumAddress: vi.fn(() => validAddress),
+        loadContractWithFetchedAbi: vi.fn(async () => { throw new Error('Provider work forbidden before authentication.') })
+      })
+      const result = await service.telenoNodeProducerRegister({ producerAddress: address })
+      expect(result.ok).toBe(false)
+      expect(deps.currentUnlockedProducerWallet).not.toHaveBeenCalled()
+      expect(deps.unlockTelenoWalletSession).not.toHaveBeenCalled()
+      expect(deps.loadContractWithFetchedAbi).not.toHaveBeenCalled()
+      expect(fetchMock).not.toHaveBeenCalled()
+    } finally {
+      fetchMock.mockRestore()
+    }
+  })
+
+  it('rejects cached signer use without fresh credentials before provider work', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue({ ok: false } as Response)
+    try {
+      const cachedWallet = { address: 'synthetic-producer', activeAccountId: 'synthetic-id', accounts: [{ id: 'synthetic-id', address: 'synthetic-producer', privateKey: 'synthetic-wif' }] }
+      const { deps, service } = createPerformanceService({
+        normalizeNodeSettings: vi.fn(() => ({ network: 'mainnet', repoPath: '/tmp/koinos', composeFile: 'docker-compose.yml', envFile: '.env', baseDir: '/tmp/.koinos', profiles: [], blockchainBackupUrl: '', backup: normalizeBackupSettings(), runtimeMode: 'native' })),
+        producerAddressFromRuntimeConfig: vi.fn(() => ({ producerAddress: 'synthetic-producer', configFilePath: null, configHasProducer: true })),
+        resolveLocalProducerPublicKey: vi.fn(() => ({ publicKey: 'synthetic-public-key', publicKeyPath: null, privateKeyPath: null })),
+        safeIsChecksumAddress: vi.fn(() => true),
+        currentUnlockedProducerWallet: vi.fn(() => cachedWallet),
+        unlockTelenoWalletSession: vi.fn(() => null)
+      })
+      const missing = await service.telenoNodeProducerRegister({ producerAddress: 'synthetic-producer' })
+      const wrong = await service.telenoNodeProducerRegister({ producerAddress: 'synthetic-producer', password: 'wrong-password' })
+      expect(missing.ok).toBe(false)
+      expect(wrong.ok).toBe(false)
+      expect(deps.currentUnlockedProducerWallet).not.toHaveBeenCalled()
+      expect(deps.loadContractWithFetchedAbi).not.toHaveBeenCalled()
+      expect(fetchMock).not.toHaveBeenCalled()
+    } finally {
+      fetchMock.mockRestore()
+    }
+  })
+
+  it.each([
+    { name: 'ordinary password', password: 'correct-password' },
+    { name: 'legacy whitespace-only password', password: '        ' }
+  ])('accepts a fresh $name on the already-registered-key path without signing', async ({ password }) => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue({ ok: false } as Response)
+    const signerMock = vi.spyOn(Signer, 'fromWif').mockImplementation(() => {
+      throw new Error('Signing is forbidden in this synthetic idempotent control.')
+    })
+    try {
+      const cachedWallet = { address: 'synthetic-producer', activeAccountId: 'synthetic-id', accounts: [{ id: 'synthetic-id', address: 'synthetic-producer', privateKey: 'synthetic-wif' }] }
+      const readPublicKey = vi.fn(async () => ({ result: { value: 'synthetic-public-key' } }))
+      const loadContract = vi.fn()
+        .mockResolvedValueOnce({ functions: { get_public_key: readPublicKey } })
+        .mockRejectedValue(new Error('Synthetic overview stopped before provider reads.'))
+      const unlock = vi.fn((suppliedPassword: string) => suppliedPassword === password ? cachedWallet : null)
+      const { deps, service } = createPerformanceService({
+        normalizeNodeSettings: vi.fn(() => ({ network: 'mainnet', repoPath: '/tmp/koinos', composeFile: 'docker-compose.yml', envFile: '.env', baseDir: '/tmp/.koinos', profiles: [], blockchainBackupUrl: '', backup: normalizeBackupSettings(), runtimeMode: 'native' })),
+        producerAddressFromRuntimeConfig: vi.fn(() => ({ producerAddress: 'synthetic-producer', configFilePath: null, configHasProducer: true })),
+        resolveLocalProducerPublicKey: vi.fn(() => ({ publicKey: 'synthetic-public-key', publicKeyPath: null, privateKeyPath: null })),
+        producerRpcTarget: vi.fn(() => ({ rpcUrl: 'http://synthetic.invalid/', rpcSource: 'synthetic' })),
+        safeIsChecksumAddress: vi.fn(() => true),
+        currentUnlockedProducerWallet: vi.fn(() => cachedWallet),
+        unlockTelenoWalletSession: unlock,
+        loadContractWithFetchedAbi: loadContract
+      })
+      const result = await service.telenoNodeProducerRegister({
+        producerAddress: 'synthetic-producer',
+        signerAccountId: 'synthetic-id',
+        password,
+        persistConfig: false,
+        persistProfile: false
+      })
+      expect(result.ok).toBe(true)
+      expect(result.output).toContain('already registered')
+      expect(unlock).toHaveBeenCalledWith(password, 'mainnet')
+      expect(readPublicKey).toHaveBeenCalledWith({ producer: 'synthetic-producer' })
+      expect(deps.currentUnlockedProducerWallet).not.toHaveBeenCalled()
+      expect(deps.persistProducerRuntimeConfig).not.toHaveBeenCalled()
+      expect(deps.saveProducerProfile).not.toHaveBeenCalled()
+      expect(signerMock).not.toHaveBeenCalled()
+    } finally {
+      signerMock.mockRestore()
+      fetchMock.mockRestore()
+    }
+  })
+})
 
 describe('dashboard performance', () => {
   it('adds the selected BASEDIR blockchain data size to the host snapshot', async () => {
